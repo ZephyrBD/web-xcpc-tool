@@ -1,2 +1,0 @@
-[test]
-preload = ["./bun-vue-plugin.ts", "./happydom.ts"]

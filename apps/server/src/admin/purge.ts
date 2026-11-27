@@ -1,29 +1,18 @@
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseConfig, type Config } from "../config";
 import type { JsonStore } from "../store/store";
 import { readConfigBase, settingsPathFor } from "./settings";
 
-/** Rows removed per store plus the archived print files deleted under printed/ and pdf/. */
+/** Rows removed per named store plus the archived files deleted. */
 export type PurgeReport = {
-  teams: number;
-  /** Team rows holding a DOMjudge password. */
-  passwords: number;
-  /** Team rows holding a login code (its own field so the UI can show both). */
-  teamCodes: number;
-  printTasks: number;
-  balloonTasks: number;
-  loginHistory: number;
-  loginRequests: number;
-  /** Files deleted recursively under printed/ + pdf/. */
+  counts: Record<string, number>;
   filesRemoved: number;
 };
 
-/**
- * The pulled-data stores, as their concrete types. Team credentials and codes
- * share one keyed map (team-passwords.json), so the password/code counts come
- * from a single scan of it.
- */
+/** One store to empty; `name` is the key its row count appears under. */
+export type PurgeTarget = { name: string; store: JsonStore<unknown> };
+
 export type PurgeDeps = {
   dataDir: string;
   /**
@@ -31,24 +20,19 @@ export type PurgeDeps = {
    * disk is missing or unparseable.
    */
   liveCfg: Config;
-  teams: JsonStore<unknown[]>;
-  printTasks: JsonStore<unknown[]>;
-  balloonTasks: JsonStore<unknown[]>;
-  loginHistory: JsonStore<unknown[]>;
-  loginRequests: JsonStore<unknown[]>;
-  /** team-passwords.json: { icpcId: { password?, teamCode?, djUsername? } | "<encrypted>" }. */
-  teamCredentials: JsonStore<Record<string, unknown>>;
+  /** Every store to empty, in report order. */
+  targets: PurgeTarget[];
   /**
    * Called after settings.json has been rewritten with an empty
    * balloon.contestId — the HTTP handler hands the result to
    * ConfigStore.replace so every request sees the reset and the poller stops.
    * Omitted by callers that only care about the files.
    */
-  contestIdReset?: (next: Config) => void;
+  resetContestId?: (next: Config) => void;
 };
 
 /** Directories holding generated/archived print artifacts. */
-const ARCHIVE_DIRS = ["printed", "pdf"] as const;
+const ARCHIVE_DIRS = ["printed"] as const;
 
 function countFiles(dir: string): number {
   let count = 0;
@@ -59,7 +43,7 @@ function countFiles(dir: string): number {
   return count;
 }
 
-/** Removes `<dataDir>/printed` and `<dataDir>/pdf` recursively; returns the files deleted. */
+/** Removes every archive dir recursively; returns the files deleted. */
 function purgeArchiveDirs(dataDir: string): number {
   let removed = 0;
   for (const name of ARCHIVE_DIRS) {
@@ -71,29 +55,25 @@ function purgeArchiveDirs(dataDir: string): number {
   return removed;
 }
 
-function countCredentials(entries: Record<string, unknown>): { passwords: number; teamCodes: number } {
-  let passwords = 0;
-  let teamCodes = 0;
-  for (const entry of Object.values(entries)) {
-    // Legacy files stored the encrypted password as a bare string value.
-    if (typeof entry === "string") {
-      if (entry) passwords += 1;
-      continue;
-    }
-    if (!entry || typeof entry !== "object") continue;
-    const e = entry as { password?: unknown; teamCode?: unknown };
-    if (e.password) passwords += 1;
-    if (e.teamCode) teamCodes += 1;
-  }
-  return { passwords, teamCodes };
+/** Arrays count their rows, keyed maps their keys; anything else is 0. */
+function rowCount(value: unknown): number {
+  if (Array.isArray(value)) return value.length;
+  if (value !== null && typeof value === "object") return Object.keys(value).length;
+  return 0;
+}
+
+/** The empty value of a store, matching the shape it holds (array or map). */
+function emptyLike(value: unknown): unknown {
+  return Array.isArray(value) ? [] : {};
 }
 
 /**
  * Clears balloon.contestId in settings.json with the same base/write sequence
  * as applySettingsPatch: the file on disk wins, a missing or unparseable one
- * falls back to the live config. The admin hash and JWT secret come from the
- * file (index.ts writes them at boot). Every other setting (domjudge
- * credentials, poll interval, print token) and secret.key survive untouched.
+ * falls back to the live config. The JWT secret comes from the file (index.ts
+ * writes it at boot), and managers.json is not touched at all. Every other
+ * setting (domjudge credentials, poll interval, print token) and secret.key
+ * survive untouched.
  */
 function resetContestId(settingsPath: string, liveCfg: Config): Config {
   const base = readConfigBase(settingsPath, liveCfg);
@@ -107,42 +87,32 @@ function resetContestId(settingsPath: string, liveCfg: Config): Config {
 }
 
 /**
- * Wipes everything pulled from DOMjudge (teams, credentials/codes, print and
- * balloon tasks, login history and approval requests, archived print files)
- * and clears the contest id so a different contest can be configured.
+ * Wipes every store named in `targets` and clears the contest id so a different
+ * contest can be configured. The list is the caller's: the set of pulled stores
+ * changes as the tool evolves, and the purge must not keep a private copy of it.
+ * `organizations.json` and the administrator accounts are never targets — they
+ * survive a purge by design.
  *
  * settings.json and secret.key survive, so the same install keeps working and
  * only the contest-scoped data has to be re-pulled.
  */
 export function purgePulledData(deps: PurgeDeps): PurgeReport {
-  const credentials = deps.teamCredentials.load();
-  const { passwords, teamCodes } = countCredentials(credentials);
+  const counts: Record<string, number> = {};
+  for (const { name, store } of deps.targets) {
+    const value = store.load();
+    counts[name] = rowCount(value);
+    // JsonStore has no "absent" state: save([]) writes a file even when none
+    // existed, so a purge on a fresh install leaves empty JSON stores behind.
+    // Harmless (every reader has the same default), and keeps the live
+    // instances in step with disk. An app purge aborted later by the settings
+    // rewrite therefore still leaves the stores empty — a genuine partial state.
+    store.save(emptyLike(value));
+  }
 
-  const report: PurgeReport = {
-    teams: deps.teams.load().length,
-    passwords,
-    teamCodes,
-    printTasks: deps.printTasks.load().length,
-    balloonTasks: deps.balloonTasks.load().length,
-    loginHistory: deps.loginHistory.load().length,
-    loginRequests: deps.loginRequests.load().length,
-    filesRemoved: purgeArchiveDirs(deps.dataDir),
-  };
-
-  // JsonStore has no "absent" state: save([]) writes a file even when none
-  // existed, so a purge on a fresh install leaves empty JSON stores behind.
-  // Harmless (every reader defaults to []), and keeps the live instances in
-  // step with disk.
-  deps.teams.save([]);
-  deps.teamCredentials.save({});
-  deps.printTasks.save([]);
-  deps.balloonTasks.save([]);
-  deps.loginHistory.save([]);
-  deps.loginRequests.save([]);
-
+  const filesRemoved = purgeArchiveDirs(deps.dataDir);
   const settingsPath = settingsPathFor(deps.dataDir);
   const updated = resetContestId(settingsPath, deps.liveCfg);
-  deps.contestIdReset?.(updated);
+  deps.resetContestId?.(updated);
 
-  return report;
+  return { counts, filesRemoved };
 }

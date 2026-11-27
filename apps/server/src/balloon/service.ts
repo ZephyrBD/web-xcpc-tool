@@ -16,6 +16,13 @@ export type BalloonTask = {
   problemLabel: string;
   teamName: string;
   location: string | null;
+  /**
+   * DOMjudge team id (`balloon.teamid`) this balloon belongs to, used to scope
+   * the overview by organisation. Optional only because rows written before
+   * this field existed have no value: an absent value is treated exactly like
+   * `null` (super-admin-only), never guessed from `teamName`.
+   */
+  teamId?: string | null;
   status: "pending" | "delivered";
   createdAt: string;
   /**
@@ -181,6 +188,12 @@ export class BalloonService {
    * team table. It only refreshes the lookup table pollOnce uses; the next poll
    * re-labels every row from the balloon API anyway, so rows are re-labelled
    * here too so the UI does not show raw team ids until then.
+   *
+   * The relabel never decides which team a row belongs to unless that is
+   * certain: a known `teamId` is kept (DOMjudge reported it), and a row without
+   * one is backfilled only from an exact id/unique name. Legacy rows that stay
+   * unresolved remain `null`, i.e. super-only, instead of being attributed by a
+   * guess — see teamFromRow.
    */
   refresh(teams: DjTeam[]): void {
     const generation = this.generation;
@@ -188,14 +201,22 @@ export class BalloonService {
     if (teams.length === 0) return;
     const rows = this.store.load();
     const next = rows.map((t) => {
-      // Pre-Task-4 rows held the raw team id as teamName (their id was the
-      // submission id); current rows hold the resolved name.
-      const team = teams.find((x) => x.name === t.teamName) ?? teams.find((x) => x.id === t.teamName);
-      if (!team || t.contestId !== this.contestId) return t;
+      if (t.contestId !== this.contestId) return t;
+      // A known `teamId` is DOMjudge's own answer (pollOnce writes `b.teamid`),
+      // so this pass touches neither the id nor the row's name: a name match
+      // must never re-attribute a row that already has one. The next poll
+      // relabels it from that id, which is the authoritative path.
+      if (t.teamId != null) return t;
+      // A row without one (pre-teamId rows, and pre-Task-4 rows whose teamName
+      // held the raw id) is backfilled only when the evidence is unambiguous;
+      // otherwise it stays `null` and super-only.
+      const team = BalloonService.teamFromRow(teams, t.teamName);
+      if (!team) return t;
       return {
         ...t,
         teamName: team.name,
         location: team.location?.description ?? t.location,
+        teamId: team.id,
       };
     });
     // Reference identity, not value equality: the map above returns the SAME
@@ -212,7 +233,7 @@ export class BalloonService {
   start(): void {
     if (this.running) return;
     // No contest configured means no balloon API to poll; leave running=false
-    // so nothing is scheduled (and /admin/api/balloon endpoints stay inert).
+    // so nothing is scheduled (and the manage balloon endpoints stay inert).
     if (!this.contestId) {
       this.running = false;
       return;
@@ -267,8 +288,11 @@ export class BalloonService {
       this.emptyWarned = false;
       this.ackPending.clear();
       // Rows are contest-keyed: the previous contest's queue must not follow
-      // the poller (the purge already empties them; this covers a settings edit).
+      // the poller (the purge already empties them; this covers a settings
+      // edit). Prune them here too, so the store — not just the poller — stops
+      // reflecting the old contest immediately.
       this.liveIds = new Set<string>();
+      this.discardForeignRows();
     }
     this.stop();
     this.start();
@@ -282,9 +306,16 @@ export class BalloonService {
    * Dispatch on a live balloon to the stored row. `stale` (the "此气球已从 DOMjudge
    * 消失" list) wins over a stored status, so a balloon hidden by a freeze does
    * not re-enter the delivery queue just because nobody has delivered it yet.
+   *
+   * Only the configured contest's rows are ever returned: the store outlives a
+   * settings edit and may still hold another contest's queue (an older data
+   * dir, or rows written before the contest id was configured). No contest
+   * configured means no "current" balloons at all — this console never shows
+   * another contest's queue as if it were this one's.
    */
   list(status?: BalloonTask["status"] | "stale"): BalloonTask[] {
-    const tasks = this.store.load();
+    if (!this.contestId) return [];
+    const tasks = this.store.load().filter((t) => t.contestId === this.contestId);
     if (status === "stale") return tasks.filter((t) => t.stale === true);
     if (status) return tasks.filter((t) => t.status === status && t.stale !== true);
     return tasks;
@@ -357,6 +388,25 @@ export class BalloonService {
     return b.contestproblem?.label ?? b.problem ?? "";
   }
 
+  /**
+   * The team a stored row WITHOUT a `teamId` refers to, or null when that cannot
+   * be decided without guessing. Pre-Task-4 rows held the raw team id as
+   * `teamName` (their id was the submission id), so that exact match wins. A
+   * display name is only accepted when exactly one team carries it: two teams
+   * can share a name, and attributing the row to the wrong one would show that
+   * organisation another organisation's balloon. A row left unresolved stays
+   * `null` (super-only), which is the safe direction.
+   */
+  private static teamFromRow(teams: DjTeam[], teamName: string): DjTeam | null {
+    // A blank label is no evidence at all (and every blank-named team would
+    // otherwise "match").
+    if (teamName === "") return null;
+    const byId = teams.find((x) => x.id === teamName);
+    if (byId) return byId;
+    const byName = teams.filter((x) => x.name === teamName);
+    return byName.length === 1 ? (byName[0] ?? null) : null;
+  }
+
   /** Balloon time, ISO-normalized; the poll time when DOMjudge omits/breaks it. */
   private static balloonTimeOf(b: DjBalloon, fallback: string): string {
     const ms = b.time ? Date.parse(b.time) : Number.NaN;
@@ -427,7 +477,12 @@ export class BalloonService {
 
     const teamById = new Map(this.teams.map((t) => [t.id, t]));
     const existing = this.store.load();
-    const existingById = new Map(existing.map((t) => [t.id, t]));
+    // Only this contest's rows may be reconciled: DOMjudge balloon ids are only
+    // meaningful within the contest that returned them, so a leftover row from
+    // another contest with the same id must not be mistaken for this poll's
+    // balloon (it would keep the old `contestId` and the live balloon would
+    // vanish from list()).
+    const existingById = new Map(existing.filter((t) => t.contestId === contestId).map((t) => [t.id, t]));
     const seen = new Set<string>();
     const liveIds = new Set<string>();
     const created: BalloonTask[] = [];
@@ -440,6 +495,9 @@ export class BalloonService {
       seen.add(id);
       liveIds.add(id);
       const team = teamById.get(b.teamid);
+      // Stored from DOMjudge itself, not from the team table: an unknown team
+      // still carries the id, which is what org scoping needs.
+      const teamId = b.teamid || null;
       const problemLabel = BalloonService.problemLabelOf(b);
       // DOMjudge's `location` is the team's seat; the local team table is only
       // a fallback for responses that omit it.
@@ -453,6 +511,7 @@ export class BalloonService {
           ...prev,
           problemLabel: problemLabel || prev.problemLabel,
           teamName: team ? team.name : prev.teamName,
+          teamId,
           location,
           stale: false,
           lastSeenAt: seenAt,
@@ -465,6 +524,9 @@ export class BalloonService {
           task.status !== prev.status ||
           task.problemLabel !== prev.problemLabel ||
           task.teamName !== prev.teamName ||
+          // Backfills a row written before teamId existed; also catches the
+          // (rare) case of DOMjudge re-attributing a balloon to another team.
+          task.teamId !== prev.teamId ||
           task.location !== prev.location ||
           wasStale ||
           task.lastSeenAt !== prev.lastSeenAt;
@@ -483,6 +545,7 @@ export class BalloonService {
           contestId,
           problemLabel,
           teamName: team ? team.name : b.teamid,
+          teamId,
           location,
           status,
           createdAt: BalloonService.balloonTimeOf(b, seenAt),

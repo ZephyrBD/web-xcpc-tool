@@ -9,6 +9,7 @@ import { createApp } from "../server";
 import {
   basePathOf,
   handleRootDjProxy,
+  isLoginPath,
   makeRootDispatch,
   resolveTarget,
   rewriteLocation,
@@ -16,15 +17,49 @@ import {
 } from "./proxy";
 import { SecretBox } from "../store/secretbox";
 import { initLogger } from "../log/logger";
-import { setDataDir } from "../store/store";
-import { TeamStore } from "../store/teams";
+import { AccountDirectory, accountKey } from "../directory/accounts";
 
 const SECRET = "proxy-test-secret";
 const KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-function testStore(): TeamStore {
-  setDataDir(mkdtempSync(join(tmpdir(), "proxy-teams-")));
-  return new TeamStore("teams.json", new SecretBox(KEY));
+/** Real directory store in a throwaway dir: the proxy reads it, never a legacy one. */
+function testAccounts(): AccountDirectory {
+  const dir = mkdtempSync(join(tmpdir(), "proxy-accounts-"));
+  return new AccountDirectory(join(dir, "directory-accounts.json"), new SecretBox(KEY));
+}
+
+/** Seeds one account row; `password` is encrypted through the directory itself. */
+function seedAccount(
+  accounts: AccountDirectory,
+  teamId: string,
+  username: string,
+  opts: { password?: string | null; roles?: string[]; enabled?: boolean } = {},
+): void {
+  accounts.store.update((cur) => ({
+    ...cur,
+    [accountKey(teamId, username)]: {
+      username,
+      userId: `u-${username}`,
+      roles: opts.roles ?? ["team"],
+      enabled: opts.enabled ?? true,
+      passwordEnc: null,
+    },
+  }));
+  if (opts.password != null) accounts.setPassword(teamId, username, opts.password);
+}
+
+/** A row whose passwordEnc cannot be decrypted (SecretBox payload validation fails). */
+function seedCorruptPassword(accounts: AccountDirectory, teamId: string, username: string): void {
+  accounts.store.update((cur) => ({
+    ...cur,
+    [accountKey(teamId, username)]: {
+      username,
+      userId: `u-${username}`,
+      roles: ["team"],
+      enabled: true,
+      passwordEnc: "v1:0000:ff:00",
+    },
+  }));
 }
 
 let hits = 0;
@@ -91,11 +126,11 @@ describe("DOMjudge root reverse proxy", () => {
   });
 
   /** Every root path is DOMjudge's: no /wxt prefix is involved. */
-  const proxy = (path: string, init: RequestInit = {}, store?: TeamStore, cfg = makeCfg()) =>
+  const proxy = (path: string, init: RequestInit = {}, accounts?: AccountDirectory, cfg = makeCfg()) =>
     handleRootDjProxy(
       new Request(`http://127.0.0.1:${upstreamPort}${path}`, init),
       cfg,
-      store,
+      accounts,
     );
 
   test("valid token forwards to upstream and passes the response through", async () => {
@@ -255,10 +290,10 @@ describe("DOMjudge root reverse proxy", () => {
     expect(Number(lastReq?.headers["content-length"])).toBe(Buffer.byteLength(body));
   });
 
-  test("request to upstream /login injects X-DOMjudge-Login/Pass from the team store", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "s3cret pw", "team1095218");
-    const token = await signTeamToken(SECRET, 3600, "2025001");
+  test("injects X-DOMjudge-Login/Pass from the token's account claim", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
     const res = await proxy(
       "/login",
       {
@@ -266,49 +301,227 @@ describe("DOMjudge root reverse proxy", () => {
         headers: { cookie: `cxtool-token=${token}`, "content-type": "application/x-www-form-urlencoded" },
         body: "username=ignored&password=ignored",
       },
-      store,
+      accounts,
     );
     expect(res.status).toBe(200);
     expect(lastReq?.path).toBe("/login");
-    // the injected login is the provisioned DOMjudge username, not the team key
+    // the injected login is the token's account, never the team key
     expect(lastReq?.headers["x-domjudge-login"]).toBe("team1095218");
     expect(lastReq?.headers["x-domjudge-pass"]).toBe(Buffer.from("s3cret pw", "utf8").toString("base64"));
   });
 
-  test("non-printable characters are stripped from the injected X-DOMjudge-Login value", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "pw", "team 2025001\t");
+  test("injects nothing when the account claim is null (cookie minted before the claim existed)", async () => {
+    const accounts = testAccounts();
+    // The row exists and has a password, but a token without a claim must not
+    // fall back to any account: it reaches upstream anonymously.
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    seedAccount(accounts, "2025001", "teambackup", { password: "backup-pw" });
     const token = await signTeamToken(SECRET, 3600, "2025001");
-    await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, store);
+    const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+    expect(res.status).toBe(200);
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("a client-supplied identity header cannot log in when the token has no account claim", async () => {
+    const accounts = testAccounts();
+    // The account and password exist, but the cookie carries no claim: the
+    // header a team wrote itself must not become the upstream identity.
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001");
+    const res = await proxy(
+      "/login",
+      {
+        headers: {
+          cookie: `cxtool-token=${token}`,
+          "x-domjudge-login": "team1095218",
+          "x-domjudge-pass": Buffer.from("s3cret pw", "utf8").toString("base64"),
+        },
+      },
+      accounts,
+    );
+    expect(res.status).toBe(200);
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("strips any client-supplied x-domjudge-login/-pass and uses the token's account", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    seedAccount(accounts, "2025001", "jury1", { password: "jury-pw", roles: ["jury"] });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    // Mixed case on purpose: Headers lowercases keys, the strip must still win.
+    const res = await proxy(
+      "/login",
+      {
+        headers: {
+          cookie: `cxtool-token=${token}`,
+          "X-DOMjudge-Login": "jury1",
+          "X-DOMjudge-Pass": Buffer.from("attacker-pw", "utf8").toString("base64"),
+        },
+      },
+      accounts,
+    );
+    expect(res.status).toBe(200);
+    expect(lastReq?.headers["x-domjudge-login"]).toBe("team1095218");
+    expect(lastReq?.headers["x-domjudge-pass"]).toBe(Buffer.from("s3cret pw", "utf8").toString("base64"));
+  });
+
+  test("client-supplied identity headers are stripped on every proxied path, not only /login", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    await proxy(
+      "/api/contests",
+      {
+        headers: {
+          cookie: `cxtool-token=${token}`,
+          "X-DOMjudge-Login": "jury1",
+          "x-domjudge-pass": Buffer.from("attacker-pw", "utf8").toString("base64"),
+        },
+      },
+      accounts,
+    );
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("a forged claim naming a non-team-role account on the same team injects nothing", async () => {
+    const accounts = testAccounts();
+    // A real jury account of team 2025001, with a password this tool can read.
+    seedAccount(accounts, "2025001", "jury1", { password: "jury-pw", roles: ["jury"] });
+    seedAccount(accounts, "2025001", "mixed1", { password: "mixed-pw", roles: ["team", "jury"] });
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    for (const claim of ["jury1", "mixed1", "no-such-account", ""]) {
+      const token = await signTeamToken(SECRET, 3600, "2025001", claim);
+      const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+      expect(res.status).toBe(200);
+      expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+      expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+    }
+  });
+
+  test("a claim naming another team's team-role account injects nothing", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025002", "teamOther", { password: "other-pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "teamOther");
+    await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("a claim naming a disabled account of the same team injects nothing", async () => {
+    const accounts = testAccounts();
+    // DOMjudge's `enabled` is the operator's mid-contest block. The password is
+    // still here (the tool set it before the block), so only the flag stops it.
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw", enabled: false });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    const res = await proxy(
+      "/login",
+      {
+        method: "POST",
+        headers: { cookie: `cxtool-token=${token}`, "content-type": "application/x-www-form-urlencoded" },
+        body: "username=ignored&password=ignored",
+      },
+      accounts,
+    );
+    expect(res.status).toBe(200);
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("a team-role account without a tool-set password is never injected", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "teambackup", { password: null });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "teambackup");
+    const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+    expect(res.status).toBe(200);
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("a corrupt passwordEnc row degrades to no injection and does not break the proxy", async () => {
+    const accounts = testAccounts();
+    seedCorruptPassword(accounts, "2025001", "team1095218");
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+
+    const chunks: string[] = [];
+    const stream = {
+      isTTY: false,
+      write: (s: string) => {
+        chunks.push(String(s));
+        return true;
+      },
+    } as unknown as NodeJS.WriteStream;
+    initLogger({ logFilePath: false, stream, color: false });
+    try {
+      const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+      expect(res.status).toBe(200);
+      expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+      expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+      const warns = chunks.join("").split("\n").filter((l) => l.includes("[W]") && l.includes("unreadable password"));
+      expect(warns.length).toBe(1);
+      expect(warns[0]).toContain("proxy");
+      expect(warns[0]).toContain("2025001");
+    } finally {
+      initLogger({ logFilePath: false });
+    }
+
+    // The corrupt row is local to one account: another team still logs in.
+    seedAccount(accounts, "2025002", "teamOther", { password: "other-pw" });
+    const other = await signTeamToken(SECRET, 3600, "2025002", "teamOther");
+    await proxy("/login", { headers: { cookie: `cxtool-token=${other}` } }, accounts);
+    expect(lastReq?.headers["x-domjudge-login"]).toBe("teamOther");
+    expect(lastReq?.headers["x-domjudge-pass"]).toBe(Buffer.from("other-pw", "utf8").toString("base64"));
+  });
+
+  test("non-printable characters are stripped from the injected X-DOMjudge-Login value", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team 2025001\t", { password: "pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team 2025001\t");
+    await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
     expect(lastReq?.headers["x-domjudge-login"]).toBe("team2025001");
   });
 
   test("login paths under a base-url prefix also get X-Headers injected", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "s3cret pw", "team1095218");
-    const token = await signTeamToken(SECRET, 3600, "2025001");
-    await proxy("/demoweb/login", { headers: { cookie: `cxtool-token=${token}` } }, store);
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    await proxy("/demoweb/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
     expect(lastReq?.path).toBe("/demoweb/login");
     expect(lastReq?.headers["x-domjudge-login"]).toBe("team1095218");
     expect(lastReq?.headers["x-domjudge-pass"]).toBe(Buffer.from("s3cret pw", "utf8").toString("base64"));
   });
 
-  test("paths merely containing 'login' as a substring do NOT get X-Headers injected", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "s3cret pw", "team1095218");
-    const token = await signTeamToken(SECRET, 3600, "2025001");
-    await proxy("/loginx", { headers: { cookie: `cxtool-token=${token}` } }, store);
-    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
-    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  test("the team's own logout and other unrelated paths do NOT get X-Headers injected", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    for (const path of ["/logout", "/logout/", "/loginx", "/login/refresh", "/js/login.js", "/demoweb/login/extra"]) {
+      await proxy(path, { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+      expect(lastReq?.path).toBe(path);
+      expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+      expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+    }
   });
 
-  test("a password without a provisioned djUsername is never injected", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "legacy-pw");
-    const token = await signTeamToken(SECRET, 3600, "2025001");
-    await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, store);
-    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
-    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  test("isLoginPath matches the DOMjudge login endpoint family only", () => {
+    for (const path of ["/login", "/login/", "/demoweb/login", "/demoweb/login/"]) {
+      expect(isLoginPath(path)).toBe(true);
+    }
+    for (const path of [
+      "/",
+      "/logout",
+      "/logout/",
+      "/loginx",
+      "/login/refresh",
+      "/demoweb/login/extra",
+      "/js/login.js",
+      "/public/login-help",
+      "/team/scoreboard",
+    ]) {
+      expect(isLoginPath(path)).toBe(false);
+    }
   });
 
   describe("root DOMjudge proxy (outside /wxt)", () => {
@@ -330,7 +543,7 @@ describe("DOMjudge root reverse proxy", () => {
     });
 
     test("dispatcher keeps the /wxt admin UI intact and proxies the rest", async () => {
-      const app = createApp(makeCfg(), { teamStore: testStore() });
+      const app = createApp(makeCfg());
       const serving = new Hono().route(CONTEXT_PATH, app);
       const dispatch = makeRootDispatch(serving, makeCfg());
       // /wxt paths reach the admin app, not the proxy
@@ -347,31 +560,54 @@ describe("DOMjudge root reverse proxy", () => {
       expect(proxied.status).toBe(200);
       expect(lastReq?.path).toBe("/api/contests");
     });
+
+    test("dispatcher passes the account directory through to the login injection", async () => {
+      const accounts = testAccounts();
+      seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+      const app = createApp(makeCfg());
+      const serving = new Hono().route(CONTEXT_PATH, app);
+      const dispatch = makeRootDispatch(serving, makeCfg(), accounts);
+      const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+      const res = await dispatch(
+        new Request(`http://127.0.0.1:${upstreamPort}/login`, { headers: { cookie: `cxtool-token=${token}` } }),
+      );
+      expect(res.status).toBe(200);
+      expect(lastReq?.headers["x-domjudge-login"]).toBe("team1095218");
+      expect(lastReq?.headers["x-domjudge-pass"]).toBe(Buffer.from("s3cret pw", "utf8").toString("base64"));
+    });
   });
 
   test("non-/login paths do NOT get X-Headers injected", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "s3cret pw");
-    const token = await signTeamToken(SECRET, 3600, "2025001");
-    await proxy("/api/contests", { headers: { cookie: `cxtool-token=${token}` } }, store);
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    await proxy("/api/contests", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
     expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
     expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
   });
 
-  test("a team without a stored credential falls back to no injection on /login", async () => {
-    const store = testStore(); // no password for "nobody"
-    const token = await signTeamToken(SECRET, 3600, "nobody");
-    const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, store);
+  test("an unknown team/account pair falls back to no injection on /login", async () => {
+    const accounts = testAccounts(); // no row at all
+    const token = await signTeamToken(SECRET, 3600, "nobody", "nobody");
+    const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+    expect(res.status).toBe(200);
+    expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
+    expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
+  });
+
+  test("without an account directory nothing is injected and nothing throws", async () => {
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    const res = await proxy("/login", { headers: { cookie: `cxtool-token=${token}` } });
     expect(res.status).toBe(200);
     expect(lastReq?.headers["x-domjudge-login"]).toBeUndefined();
     expect(lastReq?.headers["x-domjudge-pass"]).toBeUndefined();
   });
 
   test("cxtool-token is stripped from the upstream request on /login too", async () => {
-    const store = testStore();
-    store.setPassword("2025001", "pw");
-    const token = await signTeamToken(SECRET, 3600, "2025001");
-    await proxy("/login", { headers: { cookie: `cxtool-token=${token}; DOMjudgeSID=keep` } }, store);
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    await proxy("/login", { headers: { cookie: `cxtool-token=${token}; DOMjudgeSID=keep` } }, accounts);
     expect(lastReq?.cookie).toBe("DOMjudgeSID=keep");
   });
 
@@ -474,11 +710,11 @@ describe("DOMjudge base path prefix rewriting", () => {
     jwt: { secret: SECRET, ttlSeconds: 3600 },
     domjudge: { baseUrl: PREFIXED, adminUser: "", adminPassword: "", timeoutSeconds: 10 },
   });
-  const proxyPrefixed = (path: string, init: RequestInit = {}, store?: TeamStore) =>
+  const proxyPrefixed = (path: string, init: RequestInit = {}, accounts?: AccountDirectory) =>
     handleRootDjProxy(
       new Request(`http://127.0.0.1:${upstreamPort}${path}`, init),
       makePrefixedCfg(),
-      store,
+      accounts,
     );
 
   afterEach(() => {
@@ -535,6 +771,16 @@ describe("DOMjudge base path prefix rewriting", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe("/public");
     expect(hits).toBe(1);
+  });
+
+  test("/demoweb/login is injected once the base prefix is stripped (upstream keeps the prefix)", async () => {
+    const accounts = testAccounts();
+    seedAccount(accounts, "2025001", "team1095218", { password: "s3cret pw" });
+    const token = await signTeamToken(SECRET, 3600, "2025001", "team1095218");
+    await proxyPrefixed("/demoweb/login", { headers: { cookie: `cxtool-token=${token}` } }, accounts);
+    expect(lastReq?.path).toBe("/demoweb/login");
+    expect(lastReq?.headers["x-domjudge-login"]).toBe("team1095218");
+    expect(lastReq?.headers["x-domjudge-pass"]).toBe(Buffer.from("s3cret pw", "utf8").toString("base64"));
   });
 
   test("a Location on a foreign origin is never rewritten", async () => {

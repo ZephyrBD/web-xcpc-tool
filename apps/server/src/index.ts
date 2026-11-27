@@ -3,18 +3,22 @@ import { join, resolve } from "node:path";
 import { Hono } from "hono";
 import { setDataDir } from "./store/store";
 import { warnLegacyDataDir } from "./store/dataRoot";
-import { ensureAdminPassword, ensureJwtSecret, loadConfig, writeDefaultConfig, normalizeContextPathFile, CONTEXT_PATH } from "./config";
+import { ensureJwtSecret, loadConfig, writeDefaultConfig, normalizeContextPathFile, CONTEXT_PATH } from "./config";
 import { createApp } from "./server";
+import { ManagerStore } from "./managers/store";
 import { SseBus } from "./sse/bus";
-import { PrintQueue } from "./print/queue";
 import { BalloonService, type BalloonTask } from "./balloon/service";
-import { DjClient, type DjTeam } from "./domjudge/client";
+import { DjClient } from "./domjudge/client";
 import { SecretBox, ensureKeyFile } from "./store/secretbox";
 import { JsonStore } from "./store/store";
-import { TeamStore } from "./store/teams";
+import { AccountDirectory } from "./directory/accounts";
+import { ContestDirectory } from "./directory/contests";
+import { GroupDirectory, OrgDirectory } from "./directory/orgs";
+import { TeamDirectory } from "./directory/teams";
 import { makeRootDispatch } from "./domjudge/proxy";
 import { getVersionInfo } from "./version";
 import { ConfigStore } from "./store/configStore";
+import { GatewayAudit } from "./gateway/audit";
 import { initLogger, log, registerSecret } from "./log/logger";
 
 /**
@@ -42,17 +46,20 @@ const cfg = loadConfig(CONFIG_PATH);
 // file and the running config agree (parseConfig logged the one INFO line).
 normalizeContextPathFile(CONFIG_PATH);
 cfg.jwt.secret = ensureJwtSecret(cfg, CONFIG_PATH);
-// First launch: generate a readable admin password (hash + plaintext persisted);
-// a configured hash is never replaced.
-const adminCfg = ensureAdminPassword(cfg, CONFIG_PATH);
-cfg.admin = adminCfg.admin;
-// The generated plaintext is printed by the banner and masked in the log file.
-registerSecret(cfg.admin.password);
+// Accounts live in managers.json, not settings.json. A fresh install gets
+// admin/admin with mustChangePassword set; the operator must change it on the
+// first login, and the banner below says so without printing any password.
+// createApp seeds the same file when no store is injected (idempotent); this
+// instance exists so the banner can report what is actually there.
+const managers = new ManagerStore(storePath("managers.json"));
+managers.bootstrapDefault();
 // The DOMjudge admin password travels in an Authorization header the proxy
 // builds; a proxy/DOMjudge error that echoes it must never land in the log
 // file in clear. Registering it here and on every change below keeps that true
 // for a password set through the admin UI too.
 registerSecret(cfg.domjudge.adminPassword);
+// Both are settings secrets: the file log masks them however they reach a line.
+registerSecret(cfg.print.token);
 
 // Runtime config store: every request reads `configStore.current`, and the
 // admin settings PUT calls replace() so edits apply without a restart.
@@ -63,16 +70,26 @@ const configStore = new ConfigStore(cfg);
 setDataDir(STORE_DIR);
 
 const bus = new SseBus();
-const printQueue = new PrintQueue(storePath("print-tasks.json"));
 // A getter keeps DOMjudge URL/credentials/timeout in step with the store.
 const djClient = new DjClient(() => configStore.current.domjudge);
-const teamsStore = new JsonStore<DjTeam[]>(storePath("teams.json"), []);
-const teamStore = new TeamStore(
-  storePath("team-passwords.json"),
-  new SecretBox(ensureKeyFile(storePath("secret.key"))),
-);
+// One SecretBox (and one secret.key) for every encrypted field: the account
+// directory's passwords use it. createApp defaults to the same file.
+const secretBox = new SecretBox(ensureKeyFile(storePath("secret.key")));
+// Contest-independent directory: `teams.json` holds TeamRecord rows (the raw
+// DjTeam payload at this path from earlier builds is discarded by its shape
+// guard, see directory/teams.ts). `contests.json` maps contest ids to names for
+// the team page. Built here so the app and any future maintenance flow see the
+// same files; createApp defaults to the same paths.
+const teamsDir = new TeamDirectory(storePath("teams.json"));
+const accountsDir = new AccountDirectory(storePath("directory-accounts.json"), secretBox);
+const orgsDir = new OrgDirectory(storePath("organizations.json"));
+const groupsDir = new GroupDirectory(storePath("contest-groups.json"));
+const contestsDir = new ContestDirectory(storePath("contests.json"));
 // Shared with BalloonService and the purge endpoint so all three see one file.
 const balloonTasksStore = new JsonStore<BalloonTask[]>(storePath("balloon-tasks.json"), []);
+// Gateway call audit: one file for the gateway writer and the admin reader
+// (settings page, purge), never a second default behind createApp's back.
+const gatewayAudit = new GatewayAudit(storePath("gateway-audit.json"));
 const balloonService = new BalloonService({
   client: djClient,
   store: balloonTasksStore,
@@ -87,12 +104,11 @@ const balloonService = new BalloonService({
 // untouched). A change stops and restarts the loop; an empty contestId leaves
 // it stopped, exactly like start() at boot.
 configStore.onChange((next) => {
-  // A settings PUT or a purge can install a new plaintext admin password (and
-  // a new DOMjudge admin password); the file log must mask both, so every
-  // rotated value joins the secret list (registerSecret ignores empty and
-  // absurdly short values).
-  registerSecret(next.admin.password);
+  // A settings PUT or a purge can install a new DOMjudge admin password or a
+  // new print token; the file log must mask them, so every rotated value joins
+  // the secret list (registerSecret ignores empty and absurdly short values).
   registerSecret(next.domjudge.adminPassword);
+  registerSecret(next.print.token);
   balloonService.reconfigure({
     contestId: next.balloon.contestId,
     pollIntervalSeconds: next.balloon.pollIntervalSeconds,
@@ -103,12 +119,15 @@ let server: Bun.Server<never> | null = null;
 const app = createApp(configStore, {
   dataDir: STORE_DIR,
   bus,
-  printQueue,
   djClient,
-  teamsStore,
-  teamStore,
+  teamsDir,
+  accountsDir,
+  orgsDir,
+  groupsDir,
+  contestsDir,
   balloonService,
   balloonTasks: balloonTasksStore,
+  audit: gatewayAudit,
   server: { requestIP: (req) => server?.requestIP(req) ?? null },
 });
 // Mounting and the port are fixed at boot: Hono routes and Bun.serve cannot be
@@ -119,7 +138,7 @@ const serving = new Hono().route(CONTEXT_PATH, app);
 
 // Everything outside /wxt is reverse-proxied straight to DOMjudge with the same
 // team-token semantics; the admin UI keeps its own prefix untouched.
-const fetch_ = makeRootDispatch(serving, () => configStore.current, teamStore);
+const fetch_ = makeRootDispatch(serving, () => configStore.current, accountsDir);
 
 server = Bun.serve({
   fetch: fetch_,
@@ -129,19 +148,30 @@ balloonService.start();
 
 /**
  * Startup banner: everything needed to reach the tool and log in, so a fresh
- * install never needs to hand-edit settings.json. Re-printed on every start;
- * the plaintext password comes from settings.json (admin.password) and is
- * masked in data/logs/latest.log (registered as a secret above).
+ * install never needs to hand-edit settings.json. It never prints a password or
+ * token: the only credential it mentions is the built-in default pair, and
+ * only while that pair is still waiting to be changed.
  */
 const printBanner = (): void => {
   // getVersionInfo().hash is the full version string (build tag, env, or git hash).
   const version = getVersionInfo().hash;
   const base = `http://localhost:${cfg.port}${CONTEXT_PATH}`;
+  const accounts = managers.list().map((m) => m.username);
+  const bootstrapAdmin =
+    accounts.length === 1 && accounts[0] === "admin" && managers.get("admin")?.mustChangePassword === true;
   log.info("startup", `Web XCPC Tool ${version}`);
-  log.info("startup", `服务    ${base}/admin`);
-  log.info("startup", `账号    ${cfg.admin.username} / ${cfg.admin.password || "未保存明文（请在管理台「设置」页重设密码）"}`);
+  log.info("startup", `服务    ${base}/manage`);
+  log.info(
+    "startup",
+    bootstrapAdmin
+      ? "账号    admin / admin（首次登录需修改密码）"
+      : `账号    ${accounts.join(" / ") || "未配置"}（密码由各管理员自行保管）`,
+  );
   log.info("startup", `DOMjudge ${cfg.domjudge.baseUrl || "未配置"}`);
   log.info("startup", `气球    ${cfg.balloon.contestId || "未启用（未配置赛题 ID）"}`);
+  // Placeholder only: a manager's real token is shown once, when it is created
+  // or reset, and is never stored in a form this banner could print.
+  log.info("startup", `网关    ${base}/{管理员账号}/{识别Token}/`);
 };
 printBanner();
 

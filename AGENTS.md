@@ -1,40 +1,50 @@
 # AGENTS.md
 
-Java 21 Spring Boot 4 backend that serves two frontends from `src/main/resources/static` and integrates with a DOMjudge instance (auth, balloon tickets, code printing, leaderboard board). GPL-2.0 header required in Gradle files.
+Web XCPC Tool: a single Bun process that serves an admin console, a team-login flow, a balloon/print board and an org-partitioned DOMjudge gateway. TypeScript, Hono, zod, JSON files under `data/` — no database, no separate frontend build. GPL-2.0 headers required on source files that carry them.
 
-## Multi-project layout
+## Layout
 
-- **Root (Gradle)** — Spring Boot app `top.techmczs.cuitxcpctool`, entrypoint `CuitXcpcToolApplication.java`. MyBatis-Plus + encrypted H2 file DB (`cuit_xcpc.mv.db`), no Flyway — schema is `src/main/resources/script.sql`, re-run on every startup (`spring.sql.init.mode=always`).
-- **`vue/`** — Vue 3 + Element Plus management UI (npm/vue-cli). Build output goes to `../src/main/resources/static` (see `vue/vue.config.js`), public path `/cxtool/`. Dev server on port 8081 proxying `/cxtool` to the backend on 8080.
-- **`apps/`** — TypeScript/Bun rewrite (`apps/server` Hono backend, `apps/admin` Vue 3 + Vite admin UI built to `apps/server/static/`). See `script/deploy/deploy.md` for TS-side deployment.
-- **`proxy/`** — standalone Node reverse proxy for DOMjudge auto-login; independent of the build.
-- **`script/`** — ops artifacts, not build code: nginx configs, `print.sh`, Python generators for DOMjudge team/org JSON, H2 `script.sql` source.
+- **`apps/server/`** — the whole application. Every route is in `src/server.ts`; `src/index.ts` builds the process (stores, services, banner). `vendor/` holds Element Plus and Vue, embedded at build time; `src/ui/islands/` holds one plain browser script per page.
+- **`script/`** — ops artifacts: `print.sh`, `deploy/` (deploy guide, start scripts), DOMjudge team/org JSON generators.
+- **`docs/`** — `superpowers/specs/` (designs, authoritative), `superpowers/plans/` (task plans), `operators/` (what an operator follows).
+- **`data/`** — runtime state, gitignored. Never hand-edit a store file; the app owns them (tmp+rename writes).
+
+**The Java/Gradle tree, `vue/` and the `apps/admin` SPA are retired.** Do not revive them, and do not treat old plans or specs under `docs/superpowers/` that describe them as current.
 
 ## Commands
 
-Full CI build (matches `.github/workflows/build-jar.yml` order — frontends must build before Gradle, and Gradle is run with `-x test`):
-
 ```bash
-cd vue && npm install && npm run build
-./gradlew clean build
+cd apps/server && bun install
+bun test                                  # colocated *.test.ts
+bun run dev                               # or: bun run --cwd apps/server src/index.ts
+bunx tsc -p tsconfig.json --noEmit
+bun run compile                           # single-file binary to dist/
 ```
 
-- Run backend: `./gradlew bootRun` (or `java -jar build/libs/*.jar`)
-- Backend tests only: `./gradlew test` (JUnit platform)
-- TS rewrite: `bun install && bun test` in `apps/server` / `apps/admin`; admin build via `bun run build` in `apps/admin`
-- `./gradlew clean` also deletes `./pdf` (task `cleanPDF`); `cleanFronted` deletes the built static frontends
+CI (`.github/workflows/ci.yml`) runs exactly `bun install --frozen-lockfile`, `bun test`, `bunx tsc --noEmit` in `apps/server`. Keep all three green.
 
-Gotchas:
-- `vue/package-lock.json` is gitignored while CI uses `npm install` — don't rely on a lockfile there; `apps/*` use Bun (`bun.lock` per app).
-- `src/main/resources/static/**` is gitignored build output — never commit it, and `git status` won't show frontend changes there.
+## Conventions
+
+- 2-space indent, double quotes, English comments, Chinese user-facing copy. Trailing newline on new files.
+- Admin pages are server-rendered HTML plus a Vue "island" script; no CDN, no runtime `node_modules` reads, no imports inside island scripts. `src/ui/islands.test.ts` fails when a page lacks a registered asset or an asset has no page.
+- Every admin JSON route lives under `/wxt/manage/api/v2/*`; page routes under `/wxt/manage/*`. `MANAGE_API_PREFIX` is the one constant. Mutating routes need `requireSuper` unless an org admin is meant to use them, and the auth middleware applies the same-origin check.
+- Tests are behavior-level: request through `createApp`, assert the response and the store, not internal calls.
+- Secrets never leave the server: no password or print token in any response body (mask them), none in `#page-data`, none in logs (the logger has a secret registry).
 
 ## Configuration & runtime quirks
 
-- Config comes from `application.properties` plus optional local `./db-secret.properties` and `./settings.properties` (generated on first launch; samples in `src/main/resources/*.properties.sample`). Both files are gitignored; `db-secret.properties` is a real secret file present in the working tree.
-- H2 password is the concatenation of two properties (`db.file.password` + `db.user.password`) — both parts are needed.
-- The backend context path is `/cxtool` — all API routes live under it.
-- `settings.properties` toggles major behavior (special OMSClient auth via cookie, `DjAuthService`; nginx token-verify flow; online-print ban; unfreeze time). The nginx flow design is documented in README.md.
+- `settings.json` (in `data/`) holds `port`, `contextPath` (fixed `/wxt`, rewritten at startup), `domjudge`, `print.token`/`print.forwardUrl`, `balloon.contestId`/`pollIntervalSeconds`, `teamLogin`, `jwt`. There is **no** `admin` block — accounts live in `managers.json`.
+- Everything except `port` and `jwt.secret` is hot-reloaded through `ConfigStore`; those two are bound at process start.
+- `balloon.contestId` is write-once: `assertContestIdMutable` allows the same value, rejects a different one, and only a data purge clears it.
+- Stored password fields are AES-256-GCM through `SecretBox`, keyed by `data/secret.key`. Losing that file invalidates every stored account password.
+- The print endpoint `/wxt/print` only records a count (and optionally forwards to `print.forwardUrl`); this tool never prints and never generates PDFs.
 
-## Where things live (backend)
+## Where things live (`apps/server`)
 
-Standard layered Spring layout under `top.techmczs.cuitxcpctool`: `controller` (Board, DjAuth, DjBalloon, DjPrint, DjTeam, Universal), `services`/`services.impl`, `mapper`, `entity` (incl. `entity.domjudge`), `dto`, `properties` (config binding), `interceptor`, `config`. Board data conversion from DOMjudge → XCPCIO format is in `BoardConvertService(Impl)`.
+- `managers/` — admin accounts: bcrypt hash, sha256 identification token, role (`super`/`org`), org scope, `enabled`, `mustChangePassword`. The anti-lockout guard is in `update`: it refuses a patch that would leave zero enabled supers.
+- `directory/` — the DOMjudge mirror: `teams.ts`, `accounts.ts` (keyed `teamId`+`username`), `orgs.ts`, `groups.ts`, `contests.ts`, `sync.ts` (`syncDirectory` pulls every mirror in one pass and reports counts).
+- `domjudge/` — `client.ts` (upstream API), `proxy.ts` (page traffic + `/login` xheaders injection), `verify.ts` (team-code login, account picker, `teamRoleAccounts`).
+- `gateway/` — the `/wxt/{manager}/{token}/...` passthrough: path shapes, token resolution (URL segment → `Authorization` → `Cookie`), header stripping, upstream credential injection, per-call audit.
+- `admin/` — JSON API handlers: auth (`requireAdmin`/`requireSuper`, same-origin), settings, purge, team actions, login history.
+- `ui/` — `shell.ts` (page HTML + nav), `assets.ts` (embedded asset whitelist), `islands/` (one browser script per page).
+- `store/` — `JsonStore` (atomic writes), `SecretBox`, data-dir helpers, logger.

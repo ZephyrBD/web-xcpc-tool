@@ -25,6 +25,19 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/**
+ * Only a same-origin absolute path may be embedded in a form or used as a
+ * redirect: a protocol-relative "//host", a full URL or a backslash-bearing
+ * path could be read as another origin by a browser (open-redirect guard).
+ * The HTTP handlers validate `next` too; this is the page's own last line.
+ */
+function safeNextPath(raw: string | null): string | null {
+  if (raw === null) return null;
+  const sameOriginPath =
+    raw.startsWith("/") && !raw.startsWith("//") && !raw.includes("\\") && !/[\r\n]/.test(raw);
+  return sameOriginPath ? raw : null;
+}
+
 function page(title: string, accent: string, body: string): Response {
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -108,6 +121,42 @@ export function verifyMissPage(): Response {
 <p>请核对屏幕上显示的队伍码后重新输入</p>`,
   );
   return new Response(res.body, { status: 403, headers: res.headers });
+}
+
+/**
+ * The team has several DOMjudge team accounts, so it picks the one this login
+ * uses (HTTP 200). The form POSTs back to /public/verify/pick with the code,
+ * team id and next target as hidden fields — `code` remains the source of
+ * truth, so the pick route re-runs the whole verification instead of trusting
+ * the posted ids.
+ */
+export function verifyAccountPickerPage(
+  teamName: string,
+  accounts: Array<{ username: string; label: string }>,
+  next: string | null,
+  code?: string | null,
+  teamId?: string | null,
+): Response {
+  const safe = safeNextPath(next);
+  const buttons = accounts
+    .map(
+      (account) =>
+        `<button type="submit" name="account" value="${escapeHtml(account.username)}">${escapeHtml(account.label)}</button>`,
+    )
+    .join("\n");
+  return page(
+    "选择登录账号",
+    PALETTE.green,
+    `<h1>选择登录账号</h1>
+<p>队伍「${escapeHtml(teamName)}」有多个可用的 DOMjudge 账号，请选择本次登录使用的账号</p>
+<form method="post" action="${VERIFY_PATH}/pick">
+${code ? `<input type="hidden" name="code" value="${escapeHtml(code)}">` : ""}
+${teamId ? `<input type="hidden" name="teamId" value="${escapeHtml(teamId)}">` : ""}
+${safe ? `<input type="hidden" name="next" value="${escapeHtml(safe)}">` : ""}
+${buttons}
+</form>
+<p class="hint">如不确定，请选择主账号</p>`,
+  );
 }
 
 /**

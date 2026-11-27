@@ -1,9 +1,10 @@
 import type { Context } from "hono";
 import { proxy } from "hono/proxy";
 import { CONTEXT_PATH, type Config } from "../config";
-import { verifyTeamToken } from "../auth/token";
+import { verifyTeamToken, type TeamTokenPayload } from "../auth/token";
 import { upstreamErrorPage } from "../pages/teamPages";
-import type { TeamStore } from "../store/teams";
+import type { AccountDirectory } from "../directory/accounts";
+import { teamRoleAccounts } from "./verify";
 import { log } from "../log/logger";
 
 /** A config snapshot, or a getter for the live one (runtime config store). */
@@ -22,6 +23,16 @@ const HOP_BY_HOP = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
+
+/**
+ * Headers only this proxy may set. They select the upstream DOMjudge identity,
+ * so a value a team sends itself is always dropped (Headers lowercases keys,
+ * which is why the lowercase names cover every client spelling).
+ */
+const IDENTITY_HEADERS = ["x-domjudge-login", "x-domjudge-pass"] as const;
+
+/** Encoded credentials for one upstream login, ready for the X-Headers. */
+type LoginInjection = { login: string; pass: string };
 
 /**
  * Path relative to this app. Under production mounting
@@ -131,6 +142,21 @@ function stripPrefixPath(path: string, prefix: string): string | null {
 /** Escapes a literal string for use inside a RegExp. */
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The DOMjudge login endpoint, matched on its final path segment (optionally a
+ * trailing slash) after the base-url prefix is stripped. DOMjudge applies its
+ * X-Headers only at `/login`, so this must fire for `/login` and
+ * `/demoweb/login` and for nothing else: `/logout` (a team's own logout),
+ * `/loginx`, `/js/login.js`, `/login/refresh` and any sub-path below a
+ * `login` segment stay credential-free.
+ */
+const LOGIN_PATH = /(?:^|\/)login\/?$/;
+
+/** Exported for the match-set regression test; see LOGIN_PATH. */
+export function isLoginPath(path: string): boolean {
+  return LOGIN_PATH.test(path);
 }
 
 /**
@@ -285,12 +311,64 @@ export function stripRequestPrefix(path: string, baseUrl: string): string {
   return rest === null ? path : rest;
 }
 
+/**
+ * Credentials to inject on this request, or null for "stay anonymous".
+ *
+ * Three independent gates, because the token is long-lived and both its claim
+ * and the directory can drift apart:
+ *
+ *  1. the token carries a non-null `account` claim — a cookie minted before the
+ *     claim existed (or a malformed one) reaches upstream without credentials;
+ *  2. that account is one of *this* team's team-role accounts (non-empty roles,
+ *     every role "team"). A jury/admin account attached to the same team gets
+ *     nothing, and no fallback identity is ever substituted;
+ *  3. the directory holds a password this tool set for exactly that account.
+ *
+ * A corrupt `passwordEnc` row makes SecretBox.decrypt throw. That degrades to
+ * gate 3 failing (no injection) rather than a 500: one bad row must not break
+ * the team's whole proxy session.
+ */
+function loginInjection(
+  accounts: AccountDirectory | undefined,
+  payload: TeamTokenPayload,
+  rest: string,
+): LoginInjection | null {
+  if (!isLoginPath(rest) || accounts === undefined || payload.account === null) return null;
+  const account = payload.account;
+  const isTeamAccount = teamRoleAccounts(accounts, payload.sub).some(
+    (candidate) => candidate.username === account,
+  );
+  if (!isTeamAccount) {
+    log.warn(
+      "proxy",
+      `login injection refused: ${account} is not an enabled team-role account of team ${payload.sub}`,
+    );
+    return null;
+  }
+  let password: string | null;
+  try {
+    password = accounts.passwordOf(payload.sub, account);
+  } catch (err) {
+    log.warn(
+      "proxy",
+      `login injection skipped: unreadable password for team ${payload.sub}/${account}`,
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  }
+  if (password === null) return null;
+  // Header values must not carry whitespace or control characters.
+  const login = account.replace(/[\s\x00-\x1f\x7f]/g, "");
+  if (!login) return null;
+  return { login, pass: Buffer.from(password, "utf8").toString("base64") };
+}
+
 /** Shared upstream forwarding: headers, login injection, proxy call. */
 async function forwardToDj(
   req: Request,
   cfg: Config,
-  teamStore: TeamStore | undefined,
-  payload: { sub: string },
+  accounts: AccountDirectory | undefined,
+  payload: TeamTokenPayload,
   rawRest: string,
 ): Promise<Response> {
   const rest = stripRequestPrefix(rawRest, cfg.domjudge.baseUrl);
@@ -304,22 +382,14 @@ async function forwardToDj(
   // original request produces a duplicate header and upstream 400s on POSTs.
   headers["content-length"] = undefined;
   headers["cookie"] = forwardCookie(req.headers.get("cookie"));
-  // DOMjudge processes X-Headers at its /login URL whatever base-url prefix
-  // precedes it: match the final path segment so /demoweb/login also gets
-  // the team credential injected for passwordless login.
-  if (/(^|\/)login(\/|$)/.test(rest)) {
-    const password = teamStore?.getPassword(payload.sub) ?? null;
-    // The team key is not the DOMjudge login name; only the username resolved
-    // at provision time may be injected. Without it there is nothing to log in.
-    const djUsername = teamStore?.getDjUsername(payload.sub) ?? null;
-    if (password !== null && djUsername !== null) {
-      // Header values must not carry whitespace or control characters.
-      const login = djUsername.replace(/[\s\x00-\x1f\x7f]/g, "");
-      if (login) {
-        headers["x-domjudge-login"] = login;
-        headers["x-domjudge-pass"] = Buffer.from(password, "utf8").toString("base64");
-      }
-    }
+  // The proxy owns these two headers on every path. Headers keys are already
+  // lowercased, so this also drops `X-DOMjudge-Login` from a team that tried to
+  // choose its own upstream identity; the injection below writes them back.
+  for (const h of IDENTITY_HEADERS) headers[h] = undefined;
+  const injection = loginInjection(accounts, payload, rest);
+  if (injection) {
+    headers["x-domjudge-login"] = injection.login;
+    headers["x-domjudge-pass"] = injection.pass;
   }
   try {
     // redirect:"manual" keeps 302s (and their Set-Cookie) verbatim: DOMjudge's
@@ -355,9 +425,15 @@ async function forwardToDj(
 /**
  * Reverse-proxy any path outside the admin contextPath directly to DOMjudge.
  * A valid team cookie is forwarded upstream; anything else is sent to the team
- * verify page (with the original URL as `next`).
+ * verify page (with the original URL as `next`). `accounts` is the directory
+ * the token's `account` claim is validated against before any credential is
+ * injected; without it every request stays anonymous.
  */
-export async function handleRootDjProxy(req: Request, src: ConfigSource, teamStore?: TeamStore): Promise<Response> {
+export async function handleRootDjProxy(
+  req: Request,
+  src: ConfigSource,
+  accounts?: AccountDirectory,
+): Promise<Response> {
   const cfg = snapshot(src);
   const token = getCookie(req.headers.get("cookie"), "cxtool-token");
   const payload = token ? await verifyTeamToken(cfg.jwt.secret, token) : null;
@@ -368,7 +444,7 @@ export async function handleRootDjProxy(req: Request, src: ConfigSource, teamSto
     const location = `${CONTEXT_PATH}/public/verify?next=${next}`;
     return Response.redirect(new URL(location, req.url).toString(), 302);
   }
-  return forwardToDj(req, cfg, teamStore, payload, new URL(req.url).pathname);
+  return forwardToDj(req, cfg, accounts, payload, new URL(req.url).pathname);
 }
 
 type HonoLike = { fetch: (req: Request) => Promise<Response> | Response };
@@ -380,13 +456,13 @@ type HonoLike = { fetch: (req: Request) => Promise<Response> | Response };
 export function makeRootDispatch(
   serving: HonoLike,
   src: ConfigSource,
-  teamStore?: TeamStore,
+  accounts?: AccountDirectory,
 ): (req: Request) => Promise<Response> {
   return async (req) => {
     const path = new URL(req.url).pathname;
     if (path === CONTEXT_PATH || path.startsWith(`${CONTEXT_PATH}/`)) {
       return serving.fetch(req);
     }
-    return handleRootDjProxy(req, src, teamStore);
+    return handleRootDjProxy(req, src, accounts);
   };
 }

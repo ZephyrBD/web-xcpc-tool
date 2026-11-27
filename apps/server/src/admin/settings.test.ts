@@ -2,17 +2,37 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { compare } from "bcryptjs";
-import { loadConfig, resetContextPathNotice } from "../config";
-import { initLogger } from "../log/logger";
+import { loadConfig, resetContextPathNotice, type Config } from "../config";
+import { initLogger, log } from "../log/logger";
+import { ManagerStore } from "../managers/store";
 import { createApp } from "../server";
-import { adminAuthHeaders } from "./auth";
-import { applySettingsPatch, assertContestIdMutable, maskToken } from "./settings";
+import type { DjClient } from "../domjudge/client";
+import { GatewayAudit } from "../gateway/audit";
+import { MANAGE_API_PREFIX, adminAuthHeaders } from "./auth";
+import {
+  applySettingsPatch,
+  assertContestIdMutable,
+  maskToken,
+  safeSettingsView,
+  settingsPatchSchema,
+} from "./settings";
 
-const loadConfigWithSecret = () => ({
+const loadConfigWithSecret = (): Config => ({
   ...loadConfig("/nonexistent/settings.json"),
   jwt: { secret: "test-secret", ttlSeconds: 3600 },
 });
+
+/**
+ * Settings API tests act as an ordinary super account: the bootstrapped
+ * admin/admin still has `mustChangePassword` set, which the API gate rejects.
+ */
+async function authHeaders(cfg: Config, dataDir: string): Promise<Record<string, string>> {
+  const managers = new ManagerStore(join(dataDir, "managers.json"));
+  if (!managers.get("tester")) {
+    managers.create({ username: "tester", password: "tester-pass", role: "super", orgIds: [] });
+  }
+  return adminAuthHeaders(cfg, managers, "tester");
+}
 
 describe("settings routes", () => {
   let dataDir: string;
@@ -25,32 +45,40 @@ describe("settings routes", () => {
     rmSync(dataDir, { recursive: true, force: true });
   });
 
-  test("GET /admin/api/settings masks secrets and never returns passwords", async () => {
+  test("GET masks secrets and never returns passwords or an admin block", async () => {
     const cfg = {
       ...loadConfigWithSecret(),
-      print: { token: "super-secret-token-1234" },
-      admin: { username: "admin", passwordHash: "$2b$10$hashhashhash", sessionTtlSeconds: 28800 },
-      domjudge: { baseUrl: "http://dj.example.com", adminUser: "djadmin", adminPassword: "dj-pass", timeoutSeconds: 10 },
+      print: { token: "super-secret-token-1234", forwardUrl: "" },
+      domjudge: {
+        baseUrl: "http://dj.example.com",
+        adminUser: "djadmin",
+        adminPassword: "dj-pass",
+        timeoutSeconds: 10,
+      },
     };
     const app = createApp(cfg, { dataDir });
-    const res = await app.request("/admin/api/settings", { headers: await adminAuthHeaders(cfg) });
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+      headers: await authHeaders(cfg, dataDir),
+    });
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
     expect((body.domjudge as Record<string, unknown>).baseUrl).toBe("http://dj.example.com");
     expect((body.domjudge as Record<string, unknown>).adminUser).toBe("djadmin");
     expect((body.print as Record<string, unknown>).tokenMasked).toBe(maskToken("super-secret-token-1234"));
+    expect(Object.hasOwn(body, "admin")).toBe(false);
     const text = JSON.stringify(body);
     expect(text).not.toContain("dj-pass");
-    expect(text).not.toContain("$2b$10$hashhashhash");
     expect(text).not.toContain("super-secret-token-1234");
     expect(text).not.toContain("adminPassword");
     expect(text).not.toContain("passwordHash");
   });
 
-  test("GET /admin/api/settings exposes version info for the footer", async () => {
+  test("GET exposes version info for the footer", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const res = await app.request("/admin/api/settings", { headers: await adminAuthHeaders(cfg) });
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+      headers: await authHeaders(cfg, dataDir),
+    });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { version?: { hash: string; year: number } };
     expect(body.version).toBeDefined();
@@ -58,10 +86,9 @@ describe("settings routes", () => {
     expect(body.version?.year).toBe(new Date().getFullYear());
   });
 
-  test("GET /admin/api/settings requires admin auth", async () => {
-    const cfg = loadConfigWithSecret();
-    const app = createApp(cfg, { dataDir });
-    const res = await app.request("/admin/api/settings");
+  test("GET requires admin auth", async () => {
+    const app = createApp(loadConfigWithSecret(), { dataDir });
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`);
     expect(res.status).toBe(401);
   });
 
@@ -69,16 +96,18 @@ describe("settings routes", () => {
     const cfg = loadConfigWithSecret();
     const settingsPath = join(dataDir, "settings.json");
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
+    const headers = await authHeaders(cfg, dataDir);
     // Seed settings.json with an existing password via a first PUT.
-    const seed = await app.request("/admin/api/settings", {
+    const seed = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
-      body: JSON.stringify({ domjudge: { baseUrl: "http://dj.old", adminUser: "djadmin", adminPassword: "real-pass" } }),
+      body: JSON.stringify({
+        domjudge: { baseUrl: "http://dj.old", adminUser: "djadmin", adminPassword: "real-pass" },
+      }),
     });
     expect(seed.status).toBe(200);
 
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ domjudge: { baseUrl: "http://dj.new", adminPassword: "" } }),
@@ -95,18 +124,17 @@ describe("settings routes", () => {
     expect(saved.domjudge.adminPassword).toBe("real-pass");
   });
 
-  test("PUT writes a settings.json the config schema accepts", async () => {
+  test("PUT writes a settings.json the config schema accepts, without an admin block", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
     const settingsPath = join(dataDir, "settings.json");
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
-      headers: await adminAuthHeaders(cfg),
+      headers: await authHeaders(cfg, dataDir),
       body: JSON.stringify({
         domjudge: { baseUrl: "https://domjudge.example.com" },
         balloon: { contestId: "contest-1", pollIntervalSeconds: 45 },
         print: { token: "print-token-xyz" },
-        admin: { username: "chief" },
       }),
     });
     expect(res.status).toBe(200);
@@ -115,23 +143,40 @@ describe("settings routes", () => {
     expect(saved.balloon.contestId).toBe("contest-1");
     expect(saved.balloon.pollIntervalSeconds).toBe(45);
     expect(saved.print.token).toBe("print-token-xyz");
-    expect(saved.admin.username).toBe("chief");
+    expect(Object.hasOwn(saved, "admin")).toBe(false);
     // Re-parse through loadConfig to prove the file is schema-valid.
     const reparsed = loadConfig(settingsPath);
     expect(reparsed.balloon.pollIntervalSeconds).toBe(45);
-    expect(reparsed.admin.username).toBe("chief");
+  });
+
+  test("PUT rejects the retired admin block with 400 and writes nothing", async () => {
+    const cfg = loadConfigWithSecret();
+    const app = createApp(cfg, { dataDir });
+    for (const patch of [
+      { admin: { password: "brand-new-pass" } },
+      { admin: { username: "chief" } },
+      { admin: { passwordHash: "$2b$10$evil" } },
+    ]) {
+      const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+        method: "PUT",
+        headers: await authHeaders(cfg, dataDir),
+        body: JSON.stringify(patch),
+      });
+      expect(res.status).toBe(400);
+    }
+    expect(existsSync(join(dataDir, "settings.json"))).toBe(false);
   });
 
   test("PUT leaves print.token unchanged when token is an empty string", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
-    await app.request("/admin/api/settings", {
+    const headers = await authHeaders(cfg, dataDir);
+    await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ print: { token: "keep-me" } }),
     });
-    await app.request("/admin/api/settings", {
+    await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ print: { token: "" } }),
@@ -140,127 +185,43 @@ describe("settings routes", () => {
     expect(saved.print.token).toBe("keep-me");
   });
 
-  test("PUT with admin.password stores a bcrypt hash and never leaks the raw password", async () => {
+  test("forwardUrl is echoed and an empty string clears it, while an absent field does not", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
+    const headers = await authHeaders(cfg, dataDir);
     const settingsPath = join(dataDir, "settings.json");
-    const headers = await adminAuthHeaders(cfg);
-    const res = await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ admin: { password: "brand-new-pass" } }),
-    });
-    expect(res.status).toBe(200);
-    const resText = JSON.stringify(await res.json());
-    expect(resText).not.toContain("brand-new-pass");
-    expect(resText).not.toContain("passwordHash");
+    const put = (print: Record<string, unknown>) =>
+      app.request(`${MANAGE_API_PREFIX}/settings`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ print }),
+      });
 
-    const savedRaw = readFileSync(settingsPath, "utf8");
-    const saved = JSON.parse(savedRaw) as { admin: { passwordHash: string; password?: string } };
-    expect(await compare("brand-new-pass", saved.admin.passwordHash)).toBe(true);
-    // Plaintext is kept alongside the hash so the startup banner can print it
-    // (design: data/settings.json is gitignored, local-disk only).
-    expect(saved.admin.password).toBe("brand-new-pass");
-    // Hashed at the same cost as initial generation.
-    expect(saved.admin.passwordHash.startsWith("$2b$10$")).toBe(true);
-  });
+    const set = await put({ token: "keep-me", forwardUrl: "http://print.local/submit" });
+    expect(set.status).toBe(200);
+    const setView = (await set.json()) as { print: { tokenMasked: string; forwardUrl: string } };
+    expect(setView.print.forwardUrl).toBe("http://print.local/submit");
+    expect(setView.print.tokenMasked).toBe(maskToken("keep-me"));
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).print.forwardUrl).toBe("http://print.local/submit");
 
-  test("PUT with admin.password stores the plaintext alongside the hash so the banner can print it", async () => {
-    const cfg = loadConfigWithSecret();
-    const app = createApp(cfg, { dataDir });
-    const settingsPath = join(dataDir, "settings.json");
-    const res = await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers: await adminAuthHeaders(cfg),
-      body: JSON.stringify({ admin: { password: "brand-new-pass" } }),
-    });
-    expect(res.status).toBe(200);
+    // Absent means "leave unchanged": the form's other saves must not clear it.
+    expect((await put({ token: "" })).status).toBe(200);
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).print.forwardUrl).toBe("http://print.local/submit");
 
-    const saved = loadConfig(settingsPath);
-    expect(saved.admin.password).toBe("brand-new-pass");
-    expect(await compare("brand-new-pass", saved.admin.passwordHash)).toBe(true);
-
-    // The new password is usable for login by a process started with the saved config.
-    const restarted = createApp({ ...saved, jwt: { secret: "test-secret", ttlSeconds: 3600 } }, { dataDir });
-    const login = await restarted.request("/admin/api/login", {
-      method: "POST",
-      body: JSON.stringify({ username: saved.admin.username, password: "brand-new-pass" }),
-    });
-    expect(login.status).toBe(200);
-
-    // The GET view still never exposes the plaintext.
-    const view = JSON.stringify(await (await restarted.request("/admin/api/settings", { headers: await adminAuthHeaders(saved) })).json());
-    expect(view).not.toContain("brand-new-pass");
-  });
-
-  test("GET /admin/api/settings never exposes admin.password", async () => {
-    const cfg = {
-      ...loadConfigWithSecret(),
-      admin: { username: "admin", passwordHash: "$2b$10$x", password: "plaintext-should-not-leak", sessionTtlSeconds: 28800 },
-    };
-    const app = createApp(cfg, { dataDir });
-    const res = await app.request("/admin/api/settings", { headers: await adminAuthHeaders(cfg) });
-    expect(res.status).toBe(200);
-    const text = JSON.stringify(await res.json());
-    expect(text).not.toContain("plaintext-should-not-leak");
-    expect(text).not.toContain("password");
-  });
-
-  test("PUT with whitespace-only admin.password is rejected with 400 and no hash written", async () => {
-    const cfg = loadConfigWithSecret();
-    const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
-    const res = await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ admin: { password: "   " } }),
-    });
-    expect(res.status).toBe(400);
-    const body = await res.json() as { error?: string };
-    expect(body.error).toContain("密码不能是空白字符");
-    // A rejected PUT must not create settings.json at all.
-    expect(existsSync(join(dataDir, "settings.json"))).toBe(false);
-  });
-
-  test("PUT with empty admin.password leaves the existing hash untouched", async () => {
-    const cfg = loadConfigWithSecret();
-    const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
-    await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ admin: { password: "keep-me-pass" } }),
-    });
-    const before = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
-    await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ admin: { password: "", username: "chief" } }),
-    });
-    const saved = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
-    expect(saved.admin.passwordHash).toBe(before.admin.passwordHash);
-    expect(saved.admin.password).toBe(before.admin.password);
-    expect(saved.admin.username).toBe("chief");
-    expect(await compare("keep-me-pass", saved.admin.passwordHash)).toBe(true);
-  });
-
-  test("PUT strips direct passwordHash attempts in the admin section", async () => {
-    const cfg = loadConfigWithSecret();
-    const app = createApp(cfg, { dataDir });
-    await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers: await adminAuthHeaders(cfg),
-      body: JSON.stringify({ admin: { passwordHash: "$2b$10$evil" } as unknown as object }),
-    });
-    const saved = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
-    expect(saved.admin.passwordHash).not.toBe("$2b$10$evil");
+    // Present and empty is the documented "only count" switch.
+    const cleared = await put({ forwardUrl: "" });
+    expect(cleared.status).toBe(200);
+    expect(((await cleared.json()) as { print: { forwardUrl: string } }).print.forwardUrl).toBe("");
+    const saved = JSON.parse(readFileSync(settingsPath, "utf8"));
+    expect(saved.print.forwardUrl).toBe("");
+    expect(saved.print.token).toBe("keep-me");
   });
 
   test("PUT accepts teamLogin window bounds and the view echoes them", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
-    const res = await app.request("/admin/api/settings", {
+    const headers = await authHeaders(cfg, dataDir);
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ teamLogin: { start: "2026-01-01T08:00:00Z", end: "2026-01-01T12:00:00Z" } }),
@@ -278,14 +239,14 @@ describe("settings routes", () => {
   test("PUT clears the teamLogin window when start/end are empty (留空 = 不限制)", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
+    const headers = await authHeaders(cfg, dataDir);
     // Set a window first so there is something to clear.
-    await app.request("/admin/api/settings", {
+    await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ teamLogin: { start: "2026-01-01T08:00:00Z", end: "2026-01-01T12:00:00Z" } }),
     });
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ teamLogin: { start: "", end: "" } }),
@@ -301,9 +262,9 @@ describe("settings routes", () => {
   test("PUT rejects a non-ISO teamLogin bound with 400", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
-      headers: await adminAuthHeaders(cfg),
+      headers: await authHeaders(cfg, dataDir),
       body: JSON.stringify({ teamLogin: { start: "next-tuesday" } }),
     });
     expect(res.status).toBe(400);
@@ -313,12 +274,158 @@ describe("settings routes", () => {
   test("PUT rejects malformed payloads with 400", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
-      headers: await adminAuthHeaders(cfg),
+      headers: await authHeaders(cfg, dataDir),
       body: JSON.stringify({ balloon: { pollIntervalSeconds: 0 } }),
     });
     expect(res.status).toBe(400);
+  });
+
+  test("a typo'd key inside any of the four sections is a 400, not a silent 已保存", async () => {
+    const cfg = loadConfigWithSecret();
+    const app = createApp(cfg, { dataDir });
+    const headers = await authHeaders(cfg, dataDir);
+    // Each patch is the one-character typo that used to strip to {} and answer
+    // 200 while writing nothing (worst for print's forwardUrl clearing).
+    const patches = [
+      { domjudge: { baseUr: "http://typo.example" } },
+      { balloon: { contestID: "c1" } },
+      { print: { forwardUr: "http://print.local/submit" } },
+      { teamLogin: { stat: "2026-01-01T08:00:00Z" } },
+    ];
+    for (const patch of patches) {
+      const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(patch),
+      });
+      expect(res.status).toBe(400);
+    }
+    // Not one byte was written by the four refusals.
+    expect(existsSync(join(dataDir, "settings.json"))).toBe(false);
+  });
+
+  test("the four sections still apply a valid patch after the strictness change", async () => {
+    const cfg = loadConfigWithSecret();
+    const app = createApp(cfg, { dataDir });
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+      method: "PUT",
+      headers: await authHeaders(cfg, dataDir),
+      body: JSON.stringify({
+        domjudge: { baseUrl: "https://dj.strict.example", adminUser: "djadmin", adminPassword: "p" },
+        balloon: { contestId: "c1", pollIntervalSeconds: 45 },
+        print: { token: "t", forwardUrl: "http://print.example/submit" },
+        teamLogin: { start: "", end: "" },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const saved = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
+    expect(saved.domjudge.baseUrl).toBe("https://dj.strict.example");
+    expect(saved.balloon.contestId).toBe("c1");
+    expect(saved.print.forwardUrl).toBe("http://print.example/submit");
+    expect(saved.teamLogin).toEqual({ start: "", end: "" });
+  });
+
+  test("a first-contestId background sync skipped by the lock is reported as skipped", async () => {
+    const cfg = loadConfigWithSecret();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const client = djStub({
+      getOrganizations: async () => {
+        calls += 1;
+        await gate;
+        return [{ id: "o1", name: "组织一" }];
+      },
+    });
+    const app = createApp(cfg, { dataDir, djClient: client });
+    const headers = await authHeaders(cfg, dataDir);
+
+    // A manual sync with no contest id takes the lock and hangs upstream.
+    const manual = app.request(`${MANAGE_API_PREFIX}/settings/sync`, { method: "POST", headers });
+    for (let i = 0; i < 50 && calls === 0; i++) await new Promise((done) => setTimeout(done, 5));
+    expect(calls).toBe(1);
+
+    // Landing the first contest id now cannot start its background pull: the
+    // response must say the tables are stale instead of "已保存，立即生效".
+    const put = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ balloon: { contestId: "c1" } }),
+    });
+    expect(put.status).toBe(200);
+    const body = (await put.json()) as { note: string; backgroundSync?: string };
+    expect(body.backgroundSync).toBe("skipped");
+    expect(body.note).toBe("设置已保存，但数据表未刷新，请点「立即同步」");
+    // The save itself did land.
+    expect(JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8")).balloon.contestId).toBe("c1");
+
+    // Release the manual run; the lock frees and a retry can sync.
+    release();
+    expect((await manual).status).toBe(200);
+    expect((await app.request(`${MANAGE_API_PREFIX}/settings/sync`, { method: "POST", headers })).status).toBe(200);
+  });
+});
+
+describe("settingsPatchSchema and safeSettingsView", () => {
+  test("rejects any patch carrying the retired admin block", () => {
+    for (const patch of [
+      { admin: { password: "x" } },
+      { admin: { username: "chief" } },
+      { admin: { passwordHash: "$2b$10$evil" } },
+    ]) {
+      expect(settingsPatchSchema.safeParse(patch).success).toBe(false);
+    }
+    // ...and an unknown top-level key in general, now that the schema is strict.
+    expect(settingsPatchSchema.safeParse({ nope: true }).success).toBe(false);
+  });
+
+  test("rejects an unknown key inside each of the four sections", () => {
+    for (const patch of [
+      { domjudge: { baseUr: "https://dj" } },
+      { balloon: { contestID: "c1" } },
+      { print: { forwardUr: "http://print.example/submit" } },
+      { teamLogin: { stat: "2026-01-01T08:00:00Z" } },
+    ]) {
+      expect(settingsPatchSchema.safeParse(patch).success).toBe(false);
+    }
+  });
+
+  test("accepts the documented sections", () => {
+    const patch = settingsPatchSchema.parse({
+      domjudge: { baseUrl: "https://dj", adminUser: "u", adminPassword: "p" },
+      balloon: { contestId: "C1", pollIntervalSeconds: 45 },
+      print: { token: "t", forwardUrl: "http://print.example/submit" },
+      teamLogin: { start: "", end: "" },
+    });
+    expect(patch.balloon?.contestId).toBe("C1");
+    expect(patch.print?.forwardUrl).toBe("http://print.example/submit");
+  });
+
+  test("safeSettingsView carries no admin block and no password or token value", () => {
+    const cfg: Config = {
+      ...loadConfigWithSecret(),
+      domjudge: {
+        baseUrl: "http://dj",
+        adminUser: "djadmin",
+        adminPassword: "dj-pass",
+        timeoutSeconds: 10,
+      },
+      print: { token: "print-secret-token", forwardUrl: "http://print.example/submit" },
+    };
+    const view = safeSettingsView(cfg);
+    expect(Object.hasOwn(view, "admin")).toBe(false);
+    const text = JSON.stringify(view);
+    expect(text).not.toContain("dj-pass");
+    expect(text).not.toContain("print-secret-token");
+    expect(text).not.toContain("adminPassword");
+    expect(text).not.toContain("passwordHash");
+    expect(view.print.tokenMasked).toBe(maskToken("print-secret-token"));
+    // forwardUrl is not a secret, so it is echoed verbatim.
+    expect(view.print.forwardUrl).toBe("http://print.example/submit");
   });
 });
 
@@ -351,7 +458,7 @@ describe("assertContestIdMutable (contest id lock)", () => {
   });
 });
 
-describe("contest id lock on PUT /admin/api/settings", () => {
+describe("contest id lock on PUT settings", () => {
   let dataDir: string;
 
   beforeEach(() => {
@@ -363,7 +470,7 @@ describe("contest id lock on PUT /admin/api/settings", () => {
   });
 
   async function seed(app: ReturnType<typeof createApp>, headers: Record<string, string>, contestId: string) {
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ balloon: { contestId } }),
@@ -374,10 +481,10 @@ describe("contest id lock on PUT /admin/api/settings", () => {
   test("setting the contest id once is allowed, changing it afterwards is 403 with a Chinese message", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
+    const headers = await authHeaders(cfg, dataDir);
     await seed(app, headers, "contest-1");
 
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ balloon: { contestId: "contest-2" } }),
@@ -395,10 +502,10 @@ describe("contest id lock on PUT /admin/api/settings", () => {
   test("re-saving the same contest id keeps working (idempotent settings form)", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
+    const headers = await authHeaders(cfg, dataDir);
     await seed(app, headers, "contest-1");
 
-    const res = await app.request("/admin/api/settings", {
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({
@@ -417,13 +524,13 @@ describe("contest id lock on PUT /admin/api/settings", () => {
     // "C1" out forever (a different string → 403), with no unlock but a purge.
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
+    const headers = await authHeaders(cfg, dataDir);
     await seed(app, headers, "  C1  ");
 
     const saved = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
     expect(saved.balloon.contestId).toBe("C1");
 
-    const again = await app.request("/admin/api/settings", {
+    const again = await app.request(`${MANAGE_API_PREFIX}/settings`, {
       method: "PUT",
       headers,
       body: JSON.stringify({ balloon: { contestId: "C1", pollIntervalSeconds: 30 } }),
@@ -439,17 +546,50 @@ describe("contest id lock on PUT /admin/api/settings", () => {
     expect(saved.balloon.contestId).toBe("C9");
   });
 
+  test("a settings PUT registers the new secrets so the file log masks them", async () => {
+    const logDir = mkdtempSync(join(tmpdir(), "settings-secret-log-"));
+    const logPath = join(logDir, "latest.log");
+    initLogger({ logFilePath: logPath, console: false });
+    try {
+      const cfg = loadConfigWithSecret();
+      const app = createApp(cfg, { dataDir });
+      const headers = await authHeaders(cfg, dataDir);
+      const printToken = "print-token-9271";
+      const adminPassword = "dj-rotated-9271";
+      const saved = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          print: { token: printToken, forwardUrl: "" },
+          domjudge: { adminPassword },
+        }),
+      });
+      expect(saved.status).toBe(200);
+
+      // Both secrets arrive as plaintext on this request; from now on the file
+      // logger must mask them (createApp registers them, not index.ts alone).
+      log.info("gateway", `print call with ${printToken} / domjudge ${adminPassword}`);
+      const text = readFileSync(logPath, "utf8");
+      expect(text).not.toContain(printToken);
+      expect(text).not.toContain(adminPassword);
+      expect(text).toContain("********");
+    } finally {
+      initLogger({ logFilePath: false });
+      rmSync(logDir, { recursive: true, force: true });
+    }
+  });
+
   test("GET exposes balloon.locked so the UI can render the field read-only", async () => {
     const cfg = loadConfigWithSecret();
     const app = createApp(cfg, { dataDir });
-    const headers = await adminAuthHeaders(cfg);
-    const unlocked = (await (await app.request("/admin/api/settings", { headers })).json()) as {
+    const headers = await authHeaders(cfg, dataDir);
+    const unlocked = (await (await app.request(`${MANAGE_API_PREFIX}/settings`, { headers })).json()) as {
       balloon: { locked?: boolean };
     };
     expect(unlocked.balloon.locked).toBe(false);
 
     await seed(app, headers, "contest-1");
-    const locked = (await (await app.request("/admin/api/settings", { headers })).json()) as {
+    const locked = (await (await app.request(`${MANAGE_API_PREFIX}/settings`, { headers })).json()) as {
       balloon: { locked?: boolean };
     };
     expect(locked.balloon.locked).toBe(true);
@@ -494,5 +634,162 @@ describe("applySettingsPatch disk-file behavior", () => {
       initLogger({ logFilePath: false });
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+/** A super's headers plus an org-role account in the same data dir. */
+async function orgHeaders(cfg: Config, dataDir: string): Promise<Record<string, string>> {
+  const managers = new ManagerStore(join(dataDir, "managers.json"));
+  if (!managers.get("orgman")) {
+    managers.create({ username: "orgman", password: "org-pass", role: "org", orgIds: [] });
+  }
+  return adminAuthHeaders(cfg, managers, "orgman");
+}
+
+/** Minimal DOMjudge client for syncDirectory; overrides break one endpoint. */
+const djStub = (overrides: Partial<DjClient> = {}): DjClient =>
+  ({
+    getOrganizations: async () => [{ id: "o1", name: "组织一" }],
+    getAllTeams: async () => [{ id: "t1", name: "Team One", organization_id: "o1" }],
+    getContests: async () => [{ id: "c1", name: "比赛一" }],
+    getTeams: async () => [{ id: "t1", name: "Team One", organization_id: "o1" }],
+    getGroups: async () => [{ id: "1", name: "正式组" }],
+    getUsers: async () => [{ id: "u1", username: "team1", team_id: "t1", roles: ["team"] }],
+    ...overrides,
+  }) as unknown as DjClient;
+
+describe("settings and gateway-audit are super-only", () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "settings-super-"));
+  });
+
+  afterEach(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  test("an org admin cannot read or write settings", async () => {
+    const cfg = loadConfigWithSecret();
+    const app = createApp(cfg, { dataDir });
+    const headers = await orgHeaders(cfg, dataDir);
+
+    expect((await app.request(`${MANAGE_API_PREFIX}/settings`, { headers })).status).toBe(403);
+    const put = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ balloon: { pollIntervalSeconds: 45 } }),
+    });
+    expect(put.status).toBe(403);
+    // The refused write must not have created the file.
+    expect(existsSync(join(dataDir, "settings.json"))).toBe(false);
+  });
+});
+
+describe("POST settings/sync and GET gateway-audit", () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), "settings-sync-"));
+  });
+
+  afterEach(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  test("sync reports organizations, teams, accounts, contests and teamsWithoutOrg", async () => {
+    const cfg = loadConfigWithSecret();
+    const app = createApp(cfg, { dataDir, djClient: djStub() });
+    const headers = await authHeaders(cfg, dataDir);
+
+    const res = await app.request(`${MANAGE_API_PREFIX}/settings/sync`, { method: "POST", headers });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      organizations: 1,
+      teams: 1,
+      accounts: 1,
+      contests: 1,
+      teamsWithoutOrg: 0,
+    });
+    // The report came from a real directory sync, not a canned object.
+    expect(JSON.parse(readFileSync(join(dataDir, "teams.json"), "utf8"))).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(dataDir, "contests.json"), "utf8"))).toEqual([
+      { id: "c1", name: "比赛一" },
+    ]);
+  });
+
+  test("the manual sync shares the background sync's lock and answers 409, never a stale report", async () => {
+    const cfg = loadConfigWithSecret();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let organizationsCalls = 0;
+    const client = djStub({
+      getOrganizations: async () => {
+        organizationsCalls += 1;
+        await gate;
+        return [{ id: "o1", name: "组织一" }];
+      },
+    });
+    const app = createApp(cfg, { dataDir, djClient: client });
+    const headers = await authHeaders(cfg, dataDir);
+
+    // First contest id: the PUT starts the background sync (same lock).
+    const put = await app.request(`${MANAGE_API_PREFIX}/settings`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ balloon: { contestId: "c1" } }),
+    });
+    expect(put.status).toBe(200);
+    expect(organizationsCalls).toBe(1);
+
+    const blocked = await app.request(`${MANAGE_API_PREFIX}/settings/sync`, { method: "POST", headers });
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      error: "已有同步正在进行，请稍候再试",
+      reason: "sync-in-flight",
+    });
+
+    // Once the background run finishes the lock frees and the call succeeds.
+    release();
+    let after: Response | null = null;
+    for (let i = 0; i < 50; i++) {
+      after = await app.request(`${MANAGE_API_PREFIX}/settings/sync`, { method: "POST", headers });
+      if (after.status === 200) break;
+      await new Promise((done) => setTimeout(done, 10));
+    }
+    expect(after!.status).toBe(200);
+    const report = (await after!.json()) as { teams: number; contests: number };
+    expect(report.teams).toBe(1);
+    expect(report.contests).toBe(1);
+  });
+
+  test("gateway-audit returns the latest 50 newest first and is super-only", async () => {
+    const cfg = loadConfigWithSecret();
+    const audit = new GatewayAudit(join(dataDir, "gateway-audit.json"));
+    for (let i = 0; i < 55; i++) {
+      audit.append({
+        manager: "mod",
+        method: "GET",
+        path: `/p${i}`,
+        status: 200,
+        at: new Date(2026, 0, 1, 0, 0, i).toISOString(),
+        ip: "10.0.0.1",
+      });
+    }
+    const app = createApp(cfg, { dataDir, audit });
+
+    const res = await app.request(`${MANAGE_API_PREFIX}/gateway-audit`, { headers: await authHeaders(cfg, dataDir) });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { calls: Array<{ path: string; manager: string }> };
+    expect(body.calls).toHaveLength(50);
+    expect(body.calls[0]!.path).toBe("/p54");
+    expect(body.calls[49]!.path).toBe("/p5");
+    expect(JSON.stringify(body)).not.toContain("token");
+
+    expect(
+      (await app.request(`${MANAGE_API_PREFIX}/gateway-audit`, { headers: await orgHeaders(cfg, dataDir) })).status,
+    ).toBe(403);
   });
 });

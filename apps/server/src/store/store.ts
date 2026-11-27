@@ -23,6 +23,11 @@ export class JsonStore<T> {
     this.defaultValue = defaultValue;
   }
 
+  /** Absolute path of the backing file (callers log its name, never its rows). */
+  get path(): string {
+    return this.filePath;
+  }
+
   load(): T {
     if (existsSync(this.filePath)) {
       const raw = readFileSync(this.filePath, "utf8");

@@ -1,81 +1,19 @@
-README.md
-.gradle
-build/
-!gradle/wrapper/gradle-wrapper.jar
-!**/src/main/**/build/
-!**/src/test/**/build/
-/.idea
+# Dependencies
+node_modules/
 
-cuit_xcpc.mv.db
-cuit_xcpc.trace.db
-db-secret.properties
+# Runtime state: the app owns these files (tmp+rename writes), never hand-edit
+data/
 
-### STS ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-bin/
-!**/src/main/**/bin/
-!**/src/test/**/bin/
+# Build output (bun run compile)
+apps/server/dist/
 
-
-### VUE ###
-.DS_Store
-node_modules
-/dist
-
-
-# local env files
-/vue/.env.local
-/vue/.env.*.local
-
-# Log files
-/vue/npm-debug.log*
-/vue/yarn-debug.log*
-/vue/yarn-error.log*
-/vue/pnpm-debug.log*
-
-# Editor directories and files
-/vue/.idea
-/vue/.vscode
-/vue/*.suo
-/vue/*.ntvs*
-/vue/*.njsproj
-/vue/*.sln
-/vue/*.sw?
-
-### IntelliJ IDEA ###
+# Editor / OS
 .idea
-*.iws
 *.iml
-*.ipr
-out/
-!**/src/main/**/out/
-!**/src/test/**/out/
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
-
-### VS Code ###
+*.iws
 .vscode/
-/pdf/
-/vue/package-lock.json
-/src/main/resources/static/**
-/settings.properties
+.DS_Store
 
-### superpowers worktrees ###
+# superpowers working artifacts
 .worktrees/
 .superpowers/
-
-### ts monorepo ###
-data/
-node_modules/
-apps/server/static/

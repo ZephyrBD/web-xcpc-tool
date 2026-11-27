@@ -1,22 +1,25 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Hono } from "hono";
-import { hashSync } from "bcryptjs";
-import { loadConfig } from "./config";
+import { loadConfig, type Config } from "./config";
 import { CONTEXT_PATH } from "./config";
-import { createApp, resolveStaticDir } from "./server";
+import { createApp } from "./server";
 import { makeRootDispatch } from "./domjudge/proxy";
 import { adminAuthHeaders } from "./admin/auth";
+import { ManagerStore } from "./managers/store";
 import { LoginHistoryStore } from "./admin/loginHistory";
-import { DjClient, type DjTeam } from "./domjudge/client";
+import { DjClient } from "./domjudge/client";
 import { BalloonService } from "./balloon/service";
 import type { BalloonTask } from "./balloon/service";
-import { PrintQueue } from "./print/queue";
+import { PrintLog } from "./print/forward";
 import { JsonStore } from "./store/store";
 import { SecretBox, ensureKeyFile } from "./store/secretbox";
-import { TeamStore } from "./store/teams";
+import { AccountDirectory, accountKey } from "./directory/accounts";
+import { TeamCodeStore } from "./directory/codes";
+import { OrgDirectory } from "./directory/orgs";
+import { TeamDirectory, type TeamRecord } from "./directory/teams";
 import { SseBus } from "./sse/bus";
 import { verifyTeamToken } from "./auth/token";
 import { LoginRequestStore } from "./auth/loginRequests";
@@ -27,11 +30,61 @@ const loadConfigWithSecret = () => ({
   jwt: { secret: "test-secret", ttlSeconds: 3600 },
 });
 
-function makeTeamStore(dataDir: string): TeamStore {
-  return new TeamStore(
-    join(dataDir, "team-passwords.json"),
+/**
+ * API tests act as an ordinary super account: the bootstrapped admin/admin
+ * still carries `mustChangePassword`, which the API gate rejects.
+ */
+async function authHeaders(cfg: Config, dataDir: string): Promise<Record<string, string>> {
+  const managers = new ManagerStore(join(dataDir, "managers.json"));
+  if (!managers.get("tester")) {
+    managers.create({ username: "tester", password: "tester-pass", role: "super", orgIds: [] });
+  }
+  return adminAuthHeaders(cfg, managers, "tester");
+}
+
+type LoginTeamSpec = { teamId: string; code?: string; seat?: string | null; orgId?: string | null };
+
+/**
+ * Directory world used by the verify routes (Task 6): a code per team, one
+ * team-role account per team. Returns the injected stores plus the minted codes.
+ */
+function makeLoginDeps(dataDir: string, specs: LoginTeamSpec[]) {
+  const codes = new TeamCodeStore(join(dataDir, "team-codes.json"));
+  const teamsDir = new TeamDirectory(join(dataDir, "teams.json"));
+  const accountsDir = new AccountDirectory(
+    join(dataDir, "directory-accounts.json"),
     new SecretBox(ensureKeyFile(join(dataDir, "secret.key"))),
   );
+  const orgsDir = new OrgDirectory(join(dataDir, "organizations.json"));
+  const records: TeamRecord[] = specs.map((s) => ({
+    id: s.teamId,
+    icpcId: null,
+    name: `队伍 ${s.teamId}`,
+    displayName: null,
+    orgId: s.orgId ?? null,
+    groupIds: [],
+    seat: s.seat ?? null,
+    contestIds: [],
+    members: [],
+  }));
+  teamsDir.replace(records);
+  accountsDir.replace(
+    Object.fromEntries(
+      specs.map((s) => [
+        accountKey(s.teamId, `dj-${s.teamId}`),
+        {
+          username: `dj-${s.teamId}`,
+          userId: `u-${s.teamId}`,
+          roles: ["team"],
+          enabled: true,
+          passwordEnc: null,
+        },
+      ]),
+    ),
+  );
+  const codeOf: Record<string, string> = {};
+  for (const s of specs) codeOf[s.teamId] = codes.set(s.teamId, s.code);
+  return { codes, teamsDir, accountsDir, orgsDir, codeOf };
 }
 
 describe("createApp", () => {
@@ -67,9 +120,9 @@ describe("createApp", () => {
     });
     const app = createApp(cfg, { dataDir, balloonService });
 
-    const res = await app.request("/admin/api/balloon-tasks/unknown/ack", {
+    const res = await app.request("/manage/api/v2/balloon-tasks/unknown/ack", {
       method: "POST",
-      headers: { "content-type": "application/json", ...(await adminAuthHeaders(cfg)) },
+      headers: { "content-type": "application/json", ...(await authHeaders(cfg, dataDir)) },
       body: JSON.stringify({}),
     });
     expect(res.status).toBe(404);
@@ -112,9 +165,9 @@ describe("createApp", () => {
     });
     const app = createApp(cfg, { dataDir, balloonService });
 
-    const res = await app.request("/admin/api/balloon-tasks/legacy-9/ack", {
+    const res = await app.request("/manage/api/v2/balloon-tasks/legacy-9/ack", {
       method: "POST",
-      headers: { "content-type": "application/json", ...(await adminAuthHeaders(cfg)) },
+      headers: { "content-type": "application/json", ...(await authHeaders(cfg, dataDir)) },
       body: JSON.stringify({}),
     });
     expect(res.status).toBe(404);
@@ -123,7 +176,7 @@ describe("createApp", () => {
     expect(store.load()[0].status).toBe("pending");
   });
 
-  test("GET /admin/api/balloon-tasks?status=stale returns only stale rows", async () => {
+  test("GET /manage/api/v2/balloon-tasks?status=stale returns only stale rows", async () => {
     const cfg = loadConfigWithSecret();
     const balloonService = new BalloonService({
       client: {} as DjClient,
@@ -134,8 +187,8 @@ describe("createApp", () => {
       schedule: () => {},
     });
     const app = createApp(cfg, { dataDir, balloonService });
-    const res = await app.request("/admin/api/balloon-tasks?status=stale", {
-      headers: await adminAuthHeaders(cfg),
+    const res = await app.request("/manage/api/v2/balloon-tasks?status=stale", {
+      headers: await authHeaders(cfg, dataDir),
     });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
@@ -160,12 +213,19 @@ describe("login approval flow (outside the login window)", () => {
   });
 
   const setup = () => {
-    const teamStore = makeTeamStore(dataDir);
-    const teamCode = teamStore.setTeamCode("icpc1");
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc1" }]);
     const loginRequests = new LoginRequestStore(join(dataDir, "login-requests.json"));
     const bus = new SseBus();
-    const app = createApp(makeCfg(), { dataDir, teamStore, loginRequests, bus });
-    return { app, teamCode, loginRequests, bus };
+    const app = createApp(makeCfg(), {
+      dataDir,
+      codes: login.codes,
+      teamsDir: login.teamsDir,
+      accountsDir: login.accountsDir,
+      orgsDir: login.orgsDir,
+      loginRequests,
+      bus,
+    });
+    return { app, teamCode: login.codeOf.icpc1, loginRequests, bus };
   };
 
   test("correct code outside the window returns the waiting page and creates one pending request", async () => {
@@ -174,7 +234,7 @@ describe("login approval flow (outside the login window)", () => {
     expect(res.status).toBe(200);
     const pending = loginRequests.listPending();
     expect(pending.length).toBe(1);
-    expect(pending[0].icpcId).toBe("icpc1");
+    expect(pending[0].teamId).toBe("icpc1");
     expect(await res.text()).toContain(pending[0].id);
     // resubmitting the same team code reuses the existing pending request
     await app.request(`/public/verify?code=${teamCode}`);
@@ -249,13 +309,19 @@ describe("login approval flow (outside the login window)", () => {
   });
 
   test("inside the login window no approval request is ever created", async () => {
-    const teamStore = makeTeamStore(dataDir);
-    const teamCode = teamStore.setTeamCode("icpc1");
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc1" }]);
     const loginRequests = new LoginRequestStore(join(dataDir, "login-requests.json"));
     const cfg = { ...loadConfigWithSecret(), teamLogin: { start: "", end: "" } };
-    const app = createApp(cfg, { dataDir, teamStore, loginRequests });
+    const app = createApp(cfg, {
+      dataDir,
+      codes: login.codes,
+      teamsDir: login.teamsDir,
+      accountsDir: login.accountsDir,
+      orgsDir: login.orgsDir,
+      loginRequests,
+    });
 
-    const res = await app.request(`/public/verify?code=${teamCode}`, { redirect: "manual" });
+    const res = await app.request(`/public/verify?code=${login.codeOf.icpc1}`, { redirect: "manual" });
     expect(res.status).toBe(302);
     expect(loginRequests.listAll().length).toBe(0);
   });
@@ -263,9 +329,6 @@ describe("login approval flow (outside the login window)", () => {
 
 describe("settings hot reload", () => {
   let dataDir: string;
-  /** bcrypt hash of "live-pass": stands in for a password bootstrapped at boot. */
-  const liveHash = hashSync("live-pass", 4);
-
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), "server-hot-reload-"));
   });
@@ -276,32 +339,38 @@ describe("settings hot reload", () => {
 
   test("a PUT that closes the login window takes effect on the same app instance", async () => {
     const store = new ConfigStore({ ...loadConfigWithSecret(), teamLogin: { start: "", end: "" } });
-    const teamStore = makeTeamStore(dataDir);
-    const teamCode = teamStore.setTeamCode("icpc1");
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc1" }]);
     const loginRequests = new LoginRequestStore(join(dataDir, "login-requests.json"));
-    const app = createApp(store, { dataDir, teamStore, loginRequests });
+    const app = createApp(store, {
+      dataDir,
+      codes: login.codes,
+      teamsDir: login.teamsDir,
+      accountsDir: login.accountsDir,
+      orgsDir: login.orgsDir,
+      loginRequests,
+    });
 
     // Window open: the valid code logs in directly.
-    const open = await app.request(`/public/verify?code=${teamCode}`, { redirect: "manual" });
+    const open = await app.request(`/public/verify?code=${login.codeOf.icpc1}`, { redirect: "manual" });
     expect(open.status).toBe(302);
     expect(loginRequests.listAll().length).toBe(0);
 
     // Close the window in the past through the admin API (same instance).
-    const put = await app.request("/admin/api/settings", {
+    const put = await app.request("/manage/api/v2/settings", {
       method: "PUT",
-      headers: await adminAuthHeaders(store.current),
+      headers: await authHeaders(store.current, dataDir),
       body: JSON.stringify({ teamLogin: { start: "", end: "2000-01-01T00:00:00Z" } }),
     });
     expect(put.status).toBe(200);
     expect((await put.json() as { note?: string }).note).toBe("已保存，立即生效");
 
-    const closed = await app.request(`/public/verify?code=${teamCode}`, { redirect: "manual" });
+    const closed = await app.request(`/public/verify?code=${login.codeOf.icpc1}`, { redirect: "manual" });
     expect(closed.status).toBe(200);
     expect(await closed.text()).toContain("等待管理员审批");
     expect(loginRequests.listPending().length).toBe(1);
 
     // GET reflects the live values too.
-    const view = await (await app.request("/admin/api/settings", { headers: await adminAuthHeaders(store.current) })).json();
+    const view = await (await app.request("/manage/api/v2/settings", { headers: await authHeaders(store.current, dataDir) })).json();
     expect((view as { teamLogin: unknown }).teamLogin).toEqual({ start: "", end: "2000-01-01T00:00:00Z" });
   });
 
@@ -311,9 +380,9 @@ describe("settings hot reload", () => {
     const changes: string[] = [];
     store.onChange((next) => changes.push(next.teamLogin.end));
 
-    const put = await app.request("/admin/api/settings", {
+    const put = await app.request("/manage/api/v2/settings", {
       method: "PUT",
-      headers: await adminAuthHeaders(store.current),
+      headers: await authHeaders(store.current, dataDir),
       body: JSON.stringify({ teamLogin: { end: "2001-01-01T00:00:00Z" } }),
     });
     expect(put.status).toBe(200);
@@ -323,35 +392,40 @@ describe("settings hot reload", () => {
 
   test("a PUT that sets a new contest id auto-syncs teams once in the background", async () => {
     const store = new ConfigStore({ ...loadConfigWithSecret(), balloon: { contestId: "", pollIntervalSeconds: 30 } });
-    const teamsStore = new JsonStore<DjTeam[]>(join(dataDir, "teams.json"), []);
+    const teamsDir = new TeamDirectory(join(dataDir, "teams.json"));
     const contestIds: string[] = [];
     const client = {
+      getOrganizations: async () => [],
+      getAllTeams: async () => [{ id: "1", icpc_id: "t1", name: "Team One" }],
+      getContests: async () => [{ id: "C1", name: "比赛一" }],
+      getGroups: async () => [],
+      getUsers: async () => [],
       getTeams: async (cid: string) => {
         contestIds.push(cid);
         return [{ id: "1", icpc_id: "t1", name: "Team One" }];
       },
     } as unknown as DjClient;
-    const app = createApp(store, { dataDir, djClient: client, teamsStore });
+    const app = createApp(store, { dataDir, djClient: client, teamsDir });
 
-    const put = await app.request("/admin/api/settings", {
+    const put = await app.request("/manage/api/v2/settings", {
       method: "PUT",
-      headers: await adminAuthHeaders(store.current),
+      headers: await authHeaders(store.current, dataDir),
       body: JSON.stringify({ balloon: { contestId: "C1" } }),
     });
     expect(put.status).toBe(200);
 
     // The sync runs in the background; poll until the team table lands.
     const deadline = Date.now() + 2000;
-    while (teamsStore.load().length === 0 && Date.now() < deadline) {
+    while (teamsDir.load().length === 0 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 5));
     }
     expect(contestIds).toEqual(["C1"]);
-    expect(teamsStore.load()[0]).toMatchObject({ name: "Team One" });
+    expect(teamsDir.load()[0]).toMatchObject({ name: "Team One" });
 
     // A second PUT with the same id must not trigger another sync.
-    const again = await app.request("/admin/api/settings", {
+    const again = await app.request("/manage/api/v2/settings", {
       method: "PUT",
-      headers: await adminAuthHeaders(store.current),
+      headers: await authHeaders(store.current, dataDir),
       body: JSON.stringify({ balloon: { contestId: "C1" } }),
     });
     expect(again.status).toBe(200);
@@ -370,9 +444,9 @@ describe("settings hot reload", () => {
     } as unknown as DjClient;
     const app = createApp(store, { dataDir, djClient: client });
 
-    const put = await app.request("/admin/api/settings", {
+    const put = await app.request("/manage/api/v2/settings", {
       method: "PUT",
-      headers: await adminAuthHeaders(store.current),
+      headers: await authHeaders(store.current, dataDir),
       body: JSON.stringify({ balloon: { pollIntervalSeconds: 60 } }),
     });
     expect(put.status).toBe(200);
@@ -380,76 +454,27 @@ describe("settings hot reload", () => {
     expect(contestIds).toEqual([]);
   });
 
-
   test("replacing print.token hot-reloads the print callback auth", async () => {
-    const store = new ConfigStore({ ...loadConfigWithSecret(), print: { token: "old-token" } });
+    const store = new ConfigStore({ ...loadConfigWithSecret(), print: { token: "old-token", forwardUrl: "" } });
     const app = createApp(store, { dataDir });
 
-    const put = await app.request("/admin/api/settings", {
+    const put = await app.request("/manage/api/v2/settings", {
       method: "PUT",
-      headers: await adminAuthHeaders(store.current),
+      headers: await authHeaders(store.current, dataDir),
       body: JSON.stringify({ print: { token: "new-token" } }),
     });
     expect(put.status).toBe(200);
 
     const form = () => {
       const fd = new FormData();
-      fd.set("file", new File([Buffer.from("%PDF-1.4 test")], "a.pdf"));
+      fd.set("file", new File([Buffer.from("int main() { return 0; }")], "main.cpp"));
+      fd.set("original", "main.cpp");
       return fd;
     };
     const stale = await app.request("/print", { method: "POST", headers: { "org.domjudge.print-token": "old-token" }, body: form() });
     expect(stale.status).toBe(403);
     const fresh = await app.request("/print", { method: "POST", headers: { "org.domjudge.print-token": "new-token" }, body: form() });
     expect(fresh.status).toBe(200);
-  });
-
-  test("an admin password change is usable for login on the same instance", async () => {
-    const store = new ConfigStore({
-      ...loadConfigWithSecret(),
-      admin: { username: "admin", passwordHash: "", sessionTtlSeconds: 28800 },
-    });
-    const app = createApp(store, { dataDir });
-    // No hash configured yet → bootstrap one via PUT with a known password.
-    const put = await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers: await adminAuthHeaders(store.current),
-      body: JSON.stringify({ admin: { password: "brand-new-pass", username: "chief" } }),
-    });
-    expect(put.status).toBe(200);
-    const login = await app.request("/admin/api/login", {
-      method: "POST",
-      body: JSON.stringify({ username: "chief", password: "brand-new-pass" }),
-    });
-    expect(login.status).toBe(200);
-  });
-
-  test("a username-only PUT on a complete settings.json keeps the stored password", async () => {
-    // Same assertion against the steady-state file (hash already on disk): the
-    // guard is a no-op here and the rename must simply work.
-    const diskCfg = {
-      ...loadConfigWithSecret(),
-      admin: { username: "admin", passwordHash: liveHash, password: "live-pass", sessionTtlSeconds: 28800 },
-    };
-    writeFileSync(join(dataDir, "settings.json"), JSON.stringify(diskCfg));
-    const store = new ConfigStore(diskCfg);
-    const app = createApp(store, { dataDir });
-
-    const put = await app.request("/admin/api/settings", {
-      method: "PUT",
-      headers: await adminAuthHeaders(store.current),
-      body: JSON.stringify({ admin: { username: "chief" } }),
-    });
-    expect(put.status).toBe(200);
-    expect(store.current.admin.username).toBe("chief");
-    expect(store.current.admin.passwordHash).toBe(liveHash);
-    const login = await app.request("/admin/api/login", {
-      method: "POST",
-      body: JSON.stringify({ username: "chief", password: "live-pass" }),
-    });
-    expect(login.status).toBe(200);
-    const saved = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
-    expect(saved.admin.username).toBe("chief");
-    expect(saved.admin.passwordHash).toBe(liveHash);
   });
 });
 
@@ -471,29 +496,46 @@ describe("admin login-request review API", () => {
 
   /** Two teams so the "recent" ordering (requestedAt desc) is meaningful. */
   const setup = () => {
-    const teamStore = makeTeamStore(dataDir);
-    const code1 = teamStore.setTeamCode("icpc1");
-    const code2 = teamStore.setTeamCode("icpc2");
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc1" }, { teamId: "icpc2" }]);
     const loginRequests = new LoginRequestStore(join(dataDir, "login-requests.json"));
     const bus = new SseBus();
     const cfg = makeCfg();
-    const app = createApp(cfg, { dataDir, teamStore, loginRequests, bus });
+    const app = createApp(cfg, {
+      dataDir,
+      codes: login.codes,
+      teamsDir: login.teamsDir,
+      accountsDir: login.accountsDir,
+      orgsDir: login.orgsDir,
+      loginRequests,
+      bus,
+    });
     const teamLogin = (code: string) => app.request(`/public/verify?code=${code}`, { redirect: "manual" });
-    const auth = () => adminAuthHeaders(cfg);
+    const auth = () => authHeaders(cfg, dataDir);
     const decide = async (id: string, decision: unknown) =>
-      app.request(`/admin/api/login-requests/${id}/decision`, {
+      app.request(`/manage/api/v2/login-requests/${id}/decision`, {
         method: "POST",
         headers: { "content-type": "application/json", ...(await auth()) },
         body: JSON.stringify({ decision }),
       });
-    return { app, cfg, teamStore, loginRequests, bus, code1, code2, teamLogin, auth, decide };
+    return {
+      app,
+      cfg,
+      login,
+      loginRequests,
+      bus,
+      code1: login.codeOf.icpc1,
+      code2: login.codeOf.icpc2,
+      teamLogin,
+      auth,
+      decide,
+    };
   };
 
   test("both endpoints reject unauthenticated requests with 401", async () => {
     const { app } = setup();
-    const list = await app.request("/admin/api/login-requests");
+    const list = await app.request("/manage/api/v2/login-requests");
     expect(list.status).toBe(401);
-    const post = await app.request("/admin/api/login-requests/any/decision", {
+    const post = await app.request("/manage/api/v2/login-requests/any/decision", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ decision: "approved" }),
@@ -506,11 +548,11 @@ describe("admin login-request review API", () => {
     await teamLogin(code1);
     await teamLogin(code2);
     const [r2, r1] = loginRequests.listPending(); // store prepends: newest first
-    expect(r1.icpcId).toBe("icpc1");
-    expect(r2.icpcId).toBe("icpc2");
+    expect(r1.teamId).toBe("icpc1");
+    expect(r2.teamId).toBe("icpc2");
 
-    const initial = await (await app.request("/admin/api/login-requests", { headers: await auth() })).json();
-    expect(initial.pending.map((r: { icpcId: string }) => r.icpcId).sort()).toEqual(["icpc1", "icpc2"]);
+    const initial = await (await app.request("/manage/api/v2/login-requests", { headers: await auth() })).json();
+    expect(initial.pending.map((r: { teamId: string }) => r.teamId).sort()).toEqual(["icpc1", "icpc2"]);
     expect(initial.recent).toEqual([]);
 
     const approvedRes = await decide(r1.id, "approved");
@@ -521,10 +563,10 @@ describe("admin login-request review API", () => {
     expect(typeof approved.decidedAt).toBe("string");
     await decide(r2.id, "rejected");
 
-    const after = await (await app.request("/admin/api/login-requests", { headers: await auth() })).json();
+    const after = await (await app.request("/manage/api/v2/login-requests", { headers: await auth() })).json();
     expect(after.pending).toEqual([]);
     // both are stamped "now", so ordering is decided by requestedAt desc; r2 was created last.
-    expect(after.recent.map((r: { icpcId: string }) => r.icpcId)).toEqual(["icpc2", "icpc1"]);
+    expect(after.recent.map((r: { teamId: string }) => r.teamId)).toEqual(["icpc2", "icpc1"]);
     const times = after.recent.map((r: { requestedAt: string }) => Date.parse(r.requestedAt));
     expect(times[0]).toBeGreaterThanOrEqual(times[1]);
   });
@@ -533,21 +575,21 @@ describe("admin login-request review API", () => {
     const { app, auth, loginRequests } = setup();
     // 55 decided + 1 still pending; seeding the store directly keeps this fast.
     for (let i = 0; i < 55; i++) {
-      const r = loginRequests.create({ icpcId: `icpc${i}`, teamCode: `code${i}`, teamName: `Team ${i}`, ip: null });
+      const r = loginRequests.create({ teamId: `icpc${i}`, teamCode: `code${i}`, teamName: `Team ${i}`, ip: null });
       loginRequests.decide(r.id, i % 2 === 0 ? "approved" : "rejected");
     }
-    loginRequests.create({ icpcId: "pending-team", teamCode: "pending-code", teamName: "Pending", ip: null });
+    loginRequests.create({ teamId: "pending-team", teamCode: "pending-code", teamName: "Pending", ip: null });
     // A claimed (already consumed) request stays in history: it is decided, not pending.
-    const claimed = loginRequests.create({ icpcId: "claimed-team", teamCode: "claimed-code", teamName: "Claimed", ip: null });
+    const claimed = loginRequests.create({ teamId: "claimed-team", teamCode: "claimed-code", teamName: "Claimed", ip: null });
     loginRequests.decide(claimed.id, "approved");
     loginRequests.consume(claimed.id);
 
-    const body = await (await app.request("/admin/api/login-requests", { headers: await auth() })).json();
+    const body = await (await app.request("/manage/api/v2/login-requests", { headers: await auth() })).json();
     expect(body.pending.length).toBe(1);
-    expect(body.pending[0].icpcId).toBe("pending-team");
+    expect(body.pending[0].teamId).toBe("pending-team");
     // 56 decided entries, newest (the claimed one) first, capped at 50.
     expect(body.recent.length).toBe(50);
-    expect(body.recent[0]).toMatchObject({ icpcId: "claimed-team", status: "claimed" });
+    expect(body.recent[0]).toMatchObject({ teamId: "claimed-team", status: "claimed" });
     expect(body.recent.every((r: { status: string }) => r.status !== "pending")).toBe(true);
   });
 
@@ -580,7 +622,7 @@ describe("admin login-request review API", () => {
     await teamLogin(code1);
     expect(events.length).toBe(1);
     expect(events[0].event).toBe("login-request");
-    expect(events[0].data).toMatchObject({ icpcId: "icpc1", status: "pending" });
+    expect(events[0].data).toMatchObject({ teamId: "icpc1", status: "pending" });
 
     // re-submitting the same code reuses the pending request → no second event
     await teamLogin(code1);
@@ -598,9 +640,9 @@ describe("admin login-request review API", () => {
 
   test("the admin SSE stream carries the login-request event", async () => {
     const { app, cfg, teamLogin, code1 } = setup();
-    const token = (await adminAuthHeaders(cfg)).authorization.slice("Bearer ".length);
+    const token = (await authHeaders(cfg, dataDir)).authorization.slice("Bearer ".length);
     const controller = new AbortController();
-    const res = await app.request(`/admin/api/events?token=${encodeURIComponent(token)}`, {
+    const res = await app.request(`/manage/api/v2/events?token=${encodeURIComponent(token)}`, {
       signal: controller.signal,
     });
     expect(res.status).toBe(200);
@@ -616,7 +658,7 @@ describe("admin login-request review API", () => {
     }
     controller.abort();
     expect(text).toContain("event: login-request");
-    expect(text).toContain(`"icpcId":"icpc1"`);
+    expect(text).toContain(`"teamId":"icpc1"`);
   });
 });
 
@@ -628,6 +670,13 @@ const BALLOONS_JSON = [
   { balloonid: 1, time: "2026-01-01T00:00:00Z", problem: "p1", contestproblem: { id: "p1", label: "A" }, teamid: "t1", done: false },
 ];
 const CONTEST_API: Record<string, unknown> = {
+  // The contest-independent directory sync (organizations → teams → contests →
+  // each contest's teams → groups → users) reads these too.
+  "/api/v4/organizations": [{ id: "o1", name: "组织一" }],
+  "/api/v4/teams": TEAMS_JSON,
+  "/api/v4/contests": [{ id: "C1", name: "比赛一" }],
+  "/api/v4/contests/C1/groups": [{ id: "1", name: "正式组" }],
+  "/api/v4/users": [],
   "/api/v4/contests/C1/teams": TEAMS_JSON,
   "/api/v4/contests/C1/problems": PROBLEMS_JSON,
   // Balloon tasks come from this endpoint only (Task 4); the judgements /
@@ -642,12 +691,12 @@ const CONTEST_API: Record<string, unknown> = {
   ],
 };
 
-const upstreamRequests: Array<{ method: string; path: string }> = [];
+const upstreamRequests: Array<{ method: string; path: string; login?: string | null }> = [];
 const upstream = Bun.serve({
   port: 0,
   fetch: (req) => {
     const path = new URL(req.url).pathname;
-    upstreamRequests.push({ method: req.method, path });
+    upstreamRequests.push({ method: req.method, path, login: req.headers.get("x-domjudge-login") });
     const data = CONTEST_API[path];
     if (data !== undefined) return Response.json(data);
     return new Response("upstream-ok", { status: 200 });
@@ -676,37 +725,49 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
       timeoutSeconds: 10,
     },
     teamLogin: { start: "", end: "" },
-    print: { token: "print-tok" },
+    print: { token: "print-tok", forwardUrl: "" },
   });
 
-  test("verify → cookie → proxy hit → print → admin list share one app instance", async () => {
-    const teamStore = makeTeamStore(dataDir);
-    teamStore.setPassword("icpc1", "team-pw");
-    const teamCode = teamStore.setTeamCode("icpc1");
-    const printQueue = new PrintQueue(join(dataDir, "print-tasks.json"));
-    const app = createApp(makeCfg(), { dataDir, teamStore, printQueue });
+  test("verify → cookie → proxy hit → print count share one app instance", async () => {
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc1" }]);
+    // The proxy injects the password this tool set for the signed account.
+    login.accountsDir.setPassword("icpc1", "dj-icpc1", "team-pw");
+    const teamCode = login.codeOf.icpc1;
+    const printLog = new PrintLog(join(dataDir, "print-log.json"));
+    const app = createApp(makeCfg(), {
+      dataDir,
+      printLog,
+      codes: login.codes,
+      teamsDir: login.teamsDir,
+      accountsDir: login.accountsDir,
+      orgsDir: login.orgsDir,
+    });
 
-    // 1. verify issues the team-token cookie carrying the icpcId
+    // 1. verify issues the team-token cookie carrying the team id and account
     const verifyRes = await app.request(`/public/verify?code=${teamCode}`, { redirect: "manual" });
     expect(verifyRes.status).toBe(302);
     const setCookie = verifyRes.headers.get("set-cookie") ?? "";
     expect(setCookie).toContain("cxtool-token=");
     const token = /cxtool-token=([^;]+)/.exec(setCookie)?.[1] ?? "";
-    expect((await verifyTeamToken("dod-test-secret", token))?.sub).toBe("icpc1");
+    const payload = await verifyTeamToken("dod-test-secret", token);
+    expect(payload?.sub).toBe("icpc1");
+    expect(payload?.account).toBe("dj-icpc1");
 
-    // 2. the cookie lets the root DOMjudge proxy reach the mock upstream
+    // 2. the cookie lets the root DOMjudge proxy reach the mock upstream, and
+    // the account claim drives the passwordless login at /login
     const serving = new Hono().route(CONTEXT_PATH, app);
-    const dispatch = makeRootDispatch(serving, makeCfg(), teamStore);
+    const dispatch = makeRootDispatch(serving, makeCfg(), login.accountsDir);
     const proxied = await dispatch(
-      new Request("http://s.test/anything", { headers: { cookie: `cxtool-token=${token}` } }),
+      new Request("http://s.test/login", { headers: { cookie: `cxtool-token=${token}` } }),
     );
     expect(proxied.status).toBe(200);
     expect(await proxied.text()).toBe("upstream-ok");
-    expect(upstreamRequests).toContainEqual({ method: "GET", path: "/anything" });
+    expect(upstreamRequests).toContainEqual({ method: "GET", path: "/login", login: "dj-icpc1" });
 
-    // 3. print callback writes the PDF and enqueues a pending task
+    // 3. a print submission is counted (no PDF, no print queue)
     const form = new FormData();
-    form.set("file", new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], "code.pdf", { type: "application/pdf" }));
+    form.set("file", new File(["int main() { return 0; }"], "main.cpp"));
+    form.set("original", "main.cpp");
     form.set("location", "A-101");
     form.set("teamname", "Team X");
     form.set("teamid", "t1");
@@ -716,25 +777,40 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
       body: form,
     });
     expect(printRes.status).toBe(200);
-    const pdfDir = join(dataDir, "pdf");
-    expect(readdirSync(pdfDir).length).toBe(1);
+    expect(await printRes.json()).toEqual({ ok: true });
+    const rows = printLog.list();
+    expect(rows.length).toBe(1);
+    expect(rows[0]).toMatchObject({
+      teamId: "t1",
+      orgId: null,
+      teamName: "Team X",
+      seat: null,
+      filename: "main.cpp",
+      forwarded: false,
+    });
 
-    // 4. admin API lists the pending print task
-    const tasks = await (await app.request("/admin/api/print-tasks", { headers: await adminAuthHeaders(makeCfg()) })).json();
-    expect(tasks.length).toBe(1);
-    expect(tasks[0].status).toBe("pending");
-    expect(tasks[0].teamName).toBe("Team X");
-    expect(tasks[0].location).toBe("A-101");
-    // server-local pdfPath must not leak to the admin API
-    expect(tasks[0].pdfPath).toBeUndefined();
+    // 4. the retired print-task admin routes are gone, not a dead route table
+    const removed = await app.request("/manage/api/v2/print-tasks", {
+      headers: await authHeaders(makeCfg(), dataDir),
+    });
+    expect(removed.status).toBe(404);
   });
 
   test("verify → proxy chain works through the fixed /wxt mount", async () => {
-    const teamStore = makeTeamStore(dataDir);
-    const teamCode = teamStore.setTeamCode("icpc2");
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc2" }]);
+    const teamCode = login.codeOf.icpc2;
     const cfg = makeCfg();
-    const serving = new Hono().route(CONTEXT_PATH, createApp(cfg, { dataDir, teamStore }));
-    const dispatch = makeRootDispatch(serving, cfg, teamStore);
+    const serving = new Hono().route(
+      CONTEXT_PATH,
+      createApp(cfg, {
+        dataDir,
+        codes: login.codes,
+        teamsDir: login.teamsDir,
+        accountsDir: login.accountsDir,
+        orgsDir: login.orgsDir,
+      }),
+    );
+    const dispatch = makeRootDispatch(serving, cfg, login.accountsDir);
 
     const verifyRes = await dispatch(
       new Request(`http://s.test${CONTEXT_PATH}/public/verify?code=${teamCode}`, { redirect: "manual" }),
@@ -753,41 +829,57 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
     );
     expect(proxied.status).toBe(200);
     expect(await proxied.text()).toBe("upstream-ok");
-    expect(upstreamRequests).toContainEqual({ method: "GET", path: "/anything" });
+    expect(upstreamRequests).toContainEqual({ method: "GET", path: "/anything", login: null });
   });
 
   test("every successful verify appends a login-history entry, newest first", async () => {
-    const teamStore = makeTeamStore(dataDir);
-    const code1 = teamStore.setTeamCode("icpc1");
-    const code2 = teamStore.setTeamCode("icpc2");
+    const login = makeLoginDeps(dataDir, [{ teamId: "icpc1" }, { teamId: "icpc2" }]);
+    const code1 = login.codeOf.icpc1;
+    const code2 = login.codeOf.icpc2;
     const history = new LoginHistoryStore(join(dataDir, "hist.json"));
-    const app = createApp(makeCfg(), { dataDir, teamStore, loginHistory: history });
+    const app = createApp(makeCfg(), {
+      dataDir,
+      loginHistory: history,
+      codes: login.codes,
+      teamsDir: login.teamsDir,
+      accountsDir: login.accountsDir,
+      orgsDir: login.orgsDir,
+    });
 
     await app.request(`/public/verify?code=${code1}`, { redirect: "manual" });
     await app.request(`/public/verify?code=${code2}`, { redirect: "manual" });
 
-    const res = await app.request("/admin/api/login-history", {
-      headers: await adminAuthHeaders(makeCfg()),
+    const res = await app.request("/manage/api/v2/login-history", {
+      headers: await authHeaders(makeCfg(), dataDir),
     });
     expect(res.status).toBe(200);
-    const rows = (await res.json()) as Array<{ icpcId: string; teamCode: string; at: string; ip: string | null }>;
-    expect(rows.map((r) => r.icpcId)).toEqual(["icpc2", "icpc1"]);
+    const rows = (await res.json()) as Array<{ teamId: string; teamCode: string; at: string; ip: string | null }>;
+    expect(rows.map((r) => r.teamId)).toEqual(["icpc2", "icpc1"]);
     expect(rows[0].teamCode).toBe(code2);
     expect(rows.every((r) => typeof r.at === "string" && !Number.isNaN(Date.parse(r.at)))).toBe(true);
   });
 
   test("wrong team code never issues a cookie", async () => {
-    const teamStore = makeTeamStore(dataDir);
-    const app = createApp(makeCfg(), { dataDir, teamStore });
+    const app = createApp(makeCfg(), { dataDir });
     const res = await app.request("/public/verify?code=zzzzzzzzzzzz");
     expect(res.status).toBe(403);
     expect(res.headers.get("set-cookie")).toBeNull();
   });
 
-  test("team sync refreshes the balloon service team lookups", async () => {
+  /** Waits for the background directory sync a settings PUT kicks off. */
+  async function waitForTeams(teamsDir: TeamDirectory, deadlineMs = 2000): Promise<TeamRecord[]> {
+    const deadline = Date.now() + deadlineMs;
+    while (teamsDir.load().length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return teamsDir.load();
+  }
+
+  test("a settings sync refreshes the balloon service team lookups", async () => {
     const cfg = makeCfg();
     const client = new DjClient(cfg.domjudge);
     const bus = new SseBus();
+    const teamsDir = new TeamDirectory(join(dataDir, "teams.json"));
     const balloonService = new BalloonService({
       client,
       store: new JsonStore(join(dataDir, "balloon-tasks.json"), []),
@@ -796,26 +888,24 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
       pollIntervalSeconds: 30,
       schedule: () => {}, // no background polling in tests
     });
-    const app = createApp(cfg, {
-      dataDir,
-      djClient: client,
-      teamsStore: new JsonStore(join(dataDir, "teams.json"), []),
-      balloonService,
-    });
+    const app = createApp(cfg, { dataDir, djClient: client, teamsDir, balloonService });
 
-    const syncRes = await app.request("/admin/api/teams/sync", {
-      method: "POST",
-      headers: { "content-type": "application/json", ...(await adminAuthHeaders(cfg)) },
-      body: JSON.stringify({ contestId: "C1" }),
+    // Task 12 removed /teams/sync; setting the contest id is the remaining sync
+    // trigger (Task 14 replaces it with /settings/sync).
+    const put = await app.request("/manage/api/v2/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...(await authHeaders(cfg, dataDir)) },
+      body: JSON.stringify({ balloon: { contestId: "C1" } }),
     });
-    expect(syncRes.status).toBe(200);
-    expect(await syncRes.json()).toEqual({ count: 1 });
+    expect(put.status).toBe(200);
+    const synced = await waitForTeams(teamsDir);
+    expect(synced[0]).toMatchObject({ id: "t1", name: "Team X", seat: "A-101" });
 
     // pollOnce reads the balloons API and resolves team name/location plus the
     // contestproblem label from the local team table.
     const created = await balloonService.pollOnce();
     expect(created).toBe(1);
-    const tasks = await (await app.request("/admin/api/balloon-tasks", { headers: await adminAuthHeaders(cfg) })).json();
+    const tasks = await (await app.request("/manage/api/v2/balloon-tasks", { headers: await authHeaders(cfg, dataDir) })).json();
     expect(tasks.length).toBe(1);
     expect(tasks[0]).toMatchObject({
       id: "1",
@@ -831,10 +921,15 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
   // balloons API instead, so a problems-endpoint failure cannot affect them
   // (there is no label mapping left to silently skip) and the failed endpoint
   // is simply never called.
-  test("team sync tolerates a problems endpoint failure without touching balloon tasks", async () => {
+  test("a settings sync tolerates a problems endpoint failure without touching balloon tasks", async () => {
     const cfg = makeCfg();
     let problemsCalled = 0;
     const client = {
+      getOrganizations: async () => [],
+      getAllTeams: async () => TEAMS_JSON,
+      getContests: async () => [{ id: "C1", name: "比赛一" }],
+      getGroups: async () => [],
+      getUsers: async () => [],
       getTeams: async () => TEAMS_JSON,
       getProblems: async () => {
         problemsCalled++;
@@ -849,6 +944,7 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
       },
     } as unknown as DjClient;
     const bus = new SseBus();
+    const teamsDir = new TeamDirectory(join(dataDir, "teams.json"));
     const balloonService = new BalloonService({
       client,
       store: new JsonStore(join(dataDir, "balloon-tasks-fail.json"), []),
@@ -857,20 +953,15 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
       pollIntervalSeconds: 30,
       schedule: () => {},
     });
-    const app = createApp(cfg, {
-      dataDir,
-      djClient: client,
-      teamsStore: new JsonStore(join(dataDir, "teams-fail.json"), []),
-      balloonService,
-    });
+    const app = createApp(cfg, { dataDir, djClient: client, teamsDir, balloonService });
 
-    const syncRes = await app.request("/admin/api/teams/sync", {
-      method: "POST",
-      headers: { "content-type": "application/json", ...(await adminAuthHeaders(cfg)) },
-      body: JSON.stringify({ contestId: "C1" }),
+    const put = await app.request("/manage/api/v2/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json", ...(await authHeaders(cfg, dataDir)) },
+      body: JSON.stringify({ balloon: { contestId: "C1" } }),
     });
-    expect(syncRes.status).toBe(200);
-    expect(await syncRes.json()).toEqual({ count: 1 });
+    expect(put.status).toBe(200);
+    await waitForTeams(teamsDir);
     expect(problemsCalled).toBe(0);
 
     const created = await balloonService.pollOnce();
@@ -879,208 +970,107 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
   });
 });
 
-describe("static hosting", () => {
-  let root: string;
-  let staticDir: string;
+describe("admin root, assets and retired paths", () => {
+  let dataDir: string;
+  const makeCfg = () => ({
+    ...loadConfig("/nonexistent/settings.json"),
+    jwt: { secret: "test-secret", ttlSeconds: 3600 },
+  });
+  const makeApp = () => new Hono().route("/wxt", createApp(makeCfg(), { dataDir }));
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "static-test-"));
-    staticDir = join(root, "static");
-    mkdirSync(join(staticDir, "assets"), { recursive: true });
-    writeFileSync(join(staticDir, "index.html"), "<!doctype html><html><head><title>admin</title></head><body>ADMIN-INDEX</body></html>");
-    writeFileSync(join(staticDir, "assets", "app-H4SH.js"), "console.log('fixture-js');");
-    writeFileSync(join(staticDir, "logo.svg"), "<svg></svg>");
-    writeFileSync(join(root, "secret.txt"), "TOP-SECRET");
+    dataDir = mkdtempSync(join(tmpdir(), "root-route-data-"));
   });
 
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
   });
 
-  const makeCfg = () => loadConfigWithSecret();
-  const makeApp = () => new Hono().route("/wxt", createApp(makeCfg(), { dataDir: mkdtempSync(join(tmpdir(), "static-data-")), staticDir }));
-
-  test("GET /wxt/ serves index.html as text/html", async () => {
-    const res = await makeApp().request("/wxt/");
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
-    expect(await res.text()).toContain("ADMIN-INDEX");
+  test("bare /wxt redirects to the console", async () => {
+    const res = await makeApp().request("/wxt", { redirect: "manual" });
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/wxt/manage");
   });
 
-  test("GET .js asset returns application/javascript", async () => {
-    const res = await makeApp().request("/wxt/assets/app-H4SH.js");
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toBe("application/javascript");
-    expect(await res.text()).toContain("fixture-js");
+  test("/wxt/ with a trailing slash redirects too", async () => {
+    const res = await makeApp().request("/wxt/", { redirect: "manual" });
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe("/wxt/manage");
   });
 
-  test("GET .svg asset returns image/svg+xml", async () => {
-    const res = await makeApp().request("/wxt/logo.svg");
+  test("a retired /dj path answers 404 instead of the console", async () => {
+    const app = makeApp();
+    for (const path of ["/wxt/dj", "/wxt/dj/", "/wxt/dj/verify", "/wxt/dj/print"]) {
+      expect((await app.request(path)).status).toBe(404);
+    }
+  });
+
+  test("the root proxy still sends a human at /dj to the verify page", async () => {
+    const dispatch = makeRootDispatch(makeApp(), makeCfg());
+    const res = await dispatch(new Request("http://s.test/dj/verify", { redirect: "manual" }));
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toContain("/wxt/public/verify?next=");
+  });
+
+  test("serves the vendored element-plus stylesheet", async () => {
+    const res = await makeApp().request("/wxt/manage/assets/element-plus/index.css");
     expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("image/svg+xml");
+    expect(res.headers.get("content-type")).toBe("text/css; charset=utf-8");
+    expect(res.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(await res.text()).toContain(".el-button");
+  });
+
+  test("serves the vue global build with a javascript content type", async () => {
+    const res = await makeApp().request("/wxt/manage/assets/vue/vue.global.prod.js");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+    expect((await res.text()).length).toBeGreaterThan(100_000);
   });
 
   test.each([
-    "/wxt/%2e%2e/secret.txt",
-    "/wxt/assets/%2e%2e/%2e%2e/secret.txt",
-    "/wxt/assets/..%2fsecret.txt",
-    "/wxt/..%5csecret.txt",
-  ])("GET %s never leaks files outside staticDir", async (path) => {
+    ["/wxt/manage/assets/element-plus/nope.js", 404],
+    // ".." (and its %2e%2e spelling) collapses during URL parsing, so these
+    // arrive as /wxt/etc/passwd: two arbitrary segments, i.e. a gateway URL,
+    // which refuses an unknown manager with 401. Either way no file is served.
+    ["/wxt/manage/assets/%2e%2e/%2e%2e/etc/passwd", 401],
+    ["/wxt/manage/assets/../../etc/passwd", 401],
+    // An encoded separator is not split by the URL parser, so this one keeps its
+    // single asset segment and reaches the whitelist with a name that decodes to
+    // "../../etc/passwd": a plain 404, and no file bytes.
+    ["/wxt/manage/assets/..%2f..%2fetc/passwd", 404],
+  ])("GET %s is not served", async (path, status) => {
     const res = await makeApp().request(path);
-    expect([403, 404]).toContain(res.status);
-    expect(await res.text()).not.toContain("TOP-SECRET");
+    expect(res.status).toBe(status);
+    expect(await res.text()).not.toContain("root:");
   });
 
-  test("deep link /wxt/login falls back to index.html", async () => {
-    const res = await makeApp().request("/wxt/login");
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
-    expect(await res.text()).toContain("ADMIN-INDEX");
-  });
-
-  test("SPA fallback does not swallow /admin/api 404s", async () => {
-    const res = await makeApp().request("/wxt/admin/api/no-such-route");
-    expect(res.status).toBe(401);
-    expect(res.headers.get("content-type")).toContain("application/json");
-  });
-
-  test("SPA deep link /wxt/settings falls back to index.html", async () => {
-    const res = await makeApp().request("/wxt/settings");
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("text/html");
-    expect(await res.text()).toContain("ADMIN-INDEX");
-  });
-
-  test("team verify page is served, not swallowed by the SPA fallback", async () => {
+  test("team verify page is served, not swallowed by a fallback", async () => {
     const res = await makeApp().request("/wxt/public/verify");
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/html");
-    const html = await res.text();
-    expect(html).toContain("请输入屏幕上显示的队伍码开始登录");
-    expect(html).not.toContain("ADMIN-INDEX");
+    expect(await res.text()).toContain("请输入屏幕上显示的队伍码开始登录");
   });
 
-  test("POST /wxt/print is reachable (no token → PROXY 403, not the SPA)", async () => {
+  test("POST /wxt/print is reachable (no token → PROXY 403)", async () => {
     const res = await makeApp().request("/wxt/print", { method: "POST" });
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: "invalid print token" });
   });
 
-  test("legacy /dj/verify is no longer a route and goes through the root proxy", async () => {
-    const dispatch = makeRootDispatch(makeApp(), makeCfg());
-    const res = await dispatch(new Request("http://s.test/dj/verify", { redirect: "manual" }));
-    // No team token: the root proxy sends humans to the new verify page.
-    expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toContain("/wxt/public/verify?next=");
+  test("an unknown manage API route is still gated as JSON, not html", async () => {
+    const res = await makeApp().request("/wxt/manage/api/v2/no-such-route");
+    expect(res.status).toBe(401);
+    expect(res.headers.get("content-type")).toContain("application/json");
   });
-
-  test.each(["/wxt/dj", "/wxt/dj/", "/wxt/dj/verify", "/wxt/dj/verify/claim", "/wxt/dj/print"])(
-    "retired %s answers 404 instead of the SPA index",
-    async (path) => {
-      const res = await makeApp().request(path);
-      expect(res.status).toBe(404);
-      expect(await res.text()).not.toContain("ADMIN-INDEX");
-    },
-  );
 
   test.each([
-    "/wxt//dj/verify",
-    "/wxt/DJ/verify",
-    "/wxt/dj//verify",
-    "/wxt/Dj/Print",
-  ])("retired path variant %s is normalized and answers 404", async (path) => {
+    "/wxt/manage/api/teams",
+    "/wxt/manage/api/v1/teams",
+    "/wxt/manage/api/v3/teams",
+    "/wxt/manage/api/V2/teams",
+  ])("the un-versioned or wrong-version API path %s is 404 (no alias, no fallback)", async (path) => {
     const res = await makeApp().request(path);
     expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("ADMIN-INDEX");
-  });
-
-  test("non-GET miss does not fall back to index.html", async () => {
-    const res = await makeApp().request("/wxt/login", { method: "POST" });
-    expect(res.status).toBe(404);
-  });
-});
-
-describe("resolveStaticDir fallback chain", () => {
-  const makeDirs = () => {
-    const root = mkdtempSync(join(tmpdir(), "static-resolve-"));
-    return { root, moduleDir: join(root, "module-static"), cwdDir: join(root, "cwd-static") };
-  };
-
-  const withEnv = async (value: string | undefined, fn: () => void | Promise<void>) => {
-    const prev = process.env.WXT_STATIC_DIR;
-    if (value === undefined) delete process.env.WXT_STATIC_DIR;
-    else process.env.WXT_STATIC_DIR = value;
-    try {
-      await fn();
-    } finally {
-      if (prev === undefined) delete process.env.WXT_STATIC_DIR;
-      else process.env.WXT_STATIC_DIR = prev;
-    }
-  };
-
-  test("explicit env dir wins over module and cwd candidates", () => {
-    const { root, moduleDir, cwdDir } = makeDirs();
-    mkdirSync(moduleDir, { recursive: true });
-    mkdirSync(cwdDir, { recursive: true });
-    withEnv(join(root, "env-static"), () => {
-      mkdirSync(join(root, "env-static"), { recursive: true });
-      expect(resolveStaticDir({ moduleStaticDir: moduleDir, cwdStaticDir: cwdDir })).toBe(
-        join(root, "env-static"),
-      );
-    });
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  test("falls back to the module dir when env is unset", () => {
-    const { root, moduleDir, cwdDir } = makeDirs();
-    mkdirSync(moduleDir, { recursive: true });
-    withEnv(undefined, () => {
-      expect(resolveStaticDir({ moduleStaticDir: moduleDir, cwdStaticDir: cwdDir })).toBe(
-        moduleDir,
-      );
-    });
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  test("falls back to the cwd dir when env and module dir are missing", () => {
-    const { root, cwdDir } = makeDirs();
-    mkdirSync(cwdDir, { recursive: true });
-    withEnv(undefined, () => {
-      // Compiled binaries have no ../static next to import.meta.dir, so
-      // cwd/static is what a release package relies on.
-      expect(resolveStaticDir({ moduleStaticDir: join(root, "missing"), cwdStaticDir: cwdDir })).toBe(
-        cwdDir,
-      );
-    });
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  test("returns the cwd candidate (resolved) when nothing exists, so hosting is simply skipped", () => {
-    const { root, moduleDir, cwdDir } = makeDirs();
-    withEnv(undefined, () => {
-      expect(resolveStaticDir({ moduleStaticDir: moduleDir, cwdStaticDir: cwdDir })).toBe(cwdDir);
-    });
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  test("createApp serves a package-root static dir via WXT_STATIC_DIR (release layout)", async () => {
-    const { root, cwdDir } = makeDirs();
-    mkdirSync(cwdDir, { recursive: true });
-    writeFileSync(join(cwdDir, "index.html"), "<!doctype html><body>PKG-INDEX</body></html>");
-    // apps/server/static cannot be hidden here (the dev server holds it open),
-    // so the env override stands in for "module dir missing"; the ordering
-    // itself (env → module → cwd) is covered by the resolveStaticDir unit tests.
-    await withEnv(cwdDir, async () => {
-      const app = new Hono().route(
-        "/wxt",
-        createApp(loadConfigWithSecret(), {
-          dataDir: mkdtempSync(join(tmpdir(), "static-cwd-data-")),
-        }),
-      );
-      const res = await app.request("/wxt/");
-      expect(res.status).toBe(200);
-      expect(await res.text()).toContain("PKG-INDEX");
-    });
-    rmSync(root, { recursive: true, force: true });
+    expect(await res.text()).not.toContain("<!doctype");
   });
 });

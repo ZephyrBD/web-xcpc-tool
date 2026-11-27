@@ -9,19 +9,25 @@ export type DjTeam = {
   name: string;
   display_name?: string;
   organization_id?: string;
+  /** Group (category) ids; the names only exist on the contest `groups` endpoint. */
+  group_ids?: string[];
   members?: string[];
   location?: { description?: string };
 };
 
-/**
- * Effective account key for a team: icpc_id when present, otherwise the
- * DOMjudge team id. Note: this key is NOT the DOMjudge login username —
- * real deployments name team accounts `team<id>`; use findTeamUser to
- * resolve the actual username for X-DOMjudge-Login.
- */
-export function teamAccountKey(t: Pick<DjTeam, "id" | "icpc_id">): string {
-  return (t.icpc_id ?? "").trim() || t.id;
-}
+/** A DOMjudge affiliation (GET /organizations), mirrored by OrgDirectory. */
+export type DjOrg = {
+  id: string;
+  name: string;
+  shortname?: string;
+  formal_name?: string;
+};
+
+/** A contest group/category (GET /contests/{cid}/groups), mirrored by GroupDirectory. */
+export type DjGroup = {
+  id: string;
+  name: string;
+};
 
 export type DjContest = {
   id: string;
@@ -257,6 +263,23 @@ export class DjClient {
     if (user.enabled !== undefined) body.enabled = user.enabled;
     if (user.team_id !== undefined) body.team_id = user.team_id;
     return this.put(`users/${encodeURIComponent(user.id)}`, body);
+  }
+
+  getOrganizations(): Promise<DjOrg[]> {
+    return this.get<DjOrg[]>("organizations");
+  }
+
+  /** Every enabled team, independent of any contest (GET /teams, no cid). */
+  getAllTeams(): Promise<DjTeam[]> {
+    return this.get<DjTeam[]>("teams");
+  }
+
+  getGroups(contestId: string): Promise<DjGroup[]> {
+    return this.get<DjGroup[]>(`contests/${contestId}/groups`);
+  }
+
+  getUsers(): Promise<DjUser[]> {
+    return this.get<DjUser[]>("users");
   }
 
   getTeams(contestId: string): Promise<DjTeam[]> {

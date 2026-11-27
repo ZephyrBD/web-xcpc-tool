@@ -1,7 +1,6 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { hashSync } from "bcryptjs";
 import { parseConfig, CONTEXT_PATH, type Config } from "../config";
 import { isoOrEmpty } from "../config";
 import { getVersionInfo } from "../version";
@@ -10,33 +9,47 @@ import { getVersionInfo } from "../version";
  * Subset of settings.json editable from the admin UI. Secret fields are
  * write-only: an empty string means "leave unchanged" so the operator can
  * update e.g. baseUrl without retyping the DOMjudge password.
+ *
+ * `.strict()` on every level: this is the whole editable surface, so an unknown
+ * top-level key (the retired `admin` block, a typo) is a 400 instead of being
+ * silently dropped. The inner sections are strict for the same reason: a typo
+ * such as `print.forwardUr` used to strip to `{}` and answer 200 "已保存" while
+ * writing nothing — exactly the silent no-op that makes clearing `forwardUrl`
+ * look like it worked. Accounts live in managers.json — they are not a setting.
  */
-export const settingsPatchSchema = z.object({
-  domjudge: z
-    .object({
-      baseUrl: z.string().optional(),
-      adminUser: z.string().optional(),
-      adminPassword: z.string().optional(),
-    })
-    .optional(),
-  balloon: z
-    .object({
-      /**
-       * Trimmed server-side: the field is write-once, so a stray `"  C1  "`
-       * would be stored verbatim and then locked (a later `"C1"` is a
-       * different value and gets 403 forever). Trimming here also keeps the
-       * lock comparison below meaningful.
-       */
-      contestId: z.string().trim().optional(),
-      pollIntervalSeconds: z.number().int().positive().optional(),
-    })
-    .optional(),
-  print: z.object({ token: z.string().optional() }).optional(),
-  teamLogin: z
-    .object({ start: isoOrEmpty.optional(), end: isoOrEmpty.optional() })
-    .optional(),
-  admin: z.object({ username: z.string().optional(), password: z.string().optional() }).optional(),
-});
+export const settingsPatchSchema = z
+  .object({
+    domjudge: z
+      .object({
+        baseUrl: z.string().optional(),
+        adminUser: z.string().optional(),
+        adminPassword: z.string().optional(),
+      })
+      .strict()
+      .optional(),
+    balloon: z
+      .object({
+        /**
+         * Trimmed server-side: the field is write-once, so a stray `"  C1  "`
+         * would be stored verbatim and then locked (a later `"C1"` is a
+         * different value and gets 403 forever). Trimming here also keeps the
+         * lock comparison below meaningful.
+         */
+        contestId: z.string().trim().optional(),
+        pollIntervalSeconds: z.number().int().positive().optional(),
+      })
+      .strict()
+      .optional(),
+    print: z
+      .object({ token: z.string().optional(), forwardUrl: z.string().optional() })
+      .strict()
+      .optional(),
+    teamLogin: z
+      .object({ start: isoOrEmpty.optional(), end: isoOrEmpty.optional() })
+      .strict()
+      .optional(),
+  })
+  .strict();
 
 export type SettingsPatch = z.infer<typeof settingsPatchSchema>;
 
@@ -61,9 +74,8 @@ export function safeSettingsView(cfg: Config) {
       pollIntervalSeconds: cfg.balloon.pollIntervalSeconds,
       locked: !!cfg.balloon.contestId,
     },
-    print: { tokenMasked: maskToken(cfg.print.token) },
+    print: { tokenMasked: maskToken(cfg.print.token), forwardUrl: cfg.print.forwardUrl },
     teamLogin: { start: cfg.teamLogin.start, end: cfg.teamLogin.end },
-    admin: { username: cfg.admin.username },
     version: getVersionInfo(),
   };
 }
@@ -92,9 +104,9 @@ export function readConfigBase(settingsPath: string, liveCfg: Config): Record<st
  * alone changes nothing until the next restart (that is what the admin PUT
  * does, and why the settings page no longer asks for one).
  *
- * The file on disk is the single source of truth: index.ts writes the admin
- * hash and JWT secret into it at boot, before the app accepts requests, so no
- * runtime backfill from the live config happens here.
+ * The file on disk is the single source of truth: index.ts writes the JWT
+ * secret (and seeds managers.json) at boot, before the app accepts requests,
+ * so no runtime backfill from the live config happens here.
  */
 export function applySettingsPatch(
   cfg: Config,
@@ -116,21 +128,17 @@ export function applySettingsPatch(
     base.balloon = { ...current.balloon, ...balloon };
   }
   if (patch.print) {
-    base.print = { ...current.print, ...(patch.print.token ? { token: patch.print.token } : {}) };
-  }
-  if (patch.teamLogin) base.teamLogin = { ...current.teamLogin, ...patch.teamLogin };
-  if (patch.admin) {
-    const { password, ...rest } = patch.admin;
-    // Only "password" comes from the UI; it is hashed here and the plaintext
-    // is kept alongside it purely so the startup banner can print it (the GET
-    // view strips both — see safeSettingsView). A direct "passwordHash" is
-    // stripped by the schema and can never be injected.
-    base.admin = {
-      ...current.admin,
-      ...rest,
-      ...(password ? { passwordHash: hashSync(password, 10), password } : {}),
+    const { token, forwardUrl } = patch.print;
+    base.print = {
+      ...current.print,
+      // Write-only secret: an empty string leaves the stored token alone.
+      ...(token ? { token } : {}),
+      // Not a secret: an explicit "" is how the operator turns forwarding off
+      // ("count only"), so only an absent field means "leave unchanged".
+      ...(forwardUrl !== undefined ? { forwardUrl } : {}),
     };
   }
+  if (patch.teamLogin) base.teamLogin = { ...current.teamLogin, ...patch.teamLogin };
 
   const updated = parseConfig(base);
   const tmpPath = `${settingsPath}.tmp`;

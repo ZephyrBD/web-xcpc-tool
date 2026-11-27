@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# CUIT XCPC TOOL (TS) quick start: install deps, build admin if missing, run server.
+# Web XCPC Tool (TS) quick start: install deps and run the server.
+# The admin console's assets are embedded at build time, so there is no
+# separate frontend build step.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 if ! command -v bun >/dev/null 2>&1; then
   echo "Bun is not installed. See script/deploy/deploy.md" >&2
   exit 1
-fi
-
-if [ ! -d apps/server/static ] || [ -z "$(ls -A apps/server/static 2>/dev/null)" ]; then
-  echo "Building admin frontend..."
-  (cd apps/admin && bun install && bun run build)
 fi
 
 cd apps/server

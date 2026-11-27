@@ -243,7 +243,87 @@ describe("BalloonService reads DOMjudge balloons", () => {
     ]);
 
     svc.refresh([{ id: "t9", name: "Real Name", location: { description: "C-303" } }]);
-    expect(svc.list()[0]).toMatchObject({ teamName: "Real Name", location: "C-303" });
+    expect(svc.list()[0]).toMatchObject({ teamName: "Real Name", location: "C-303", teamId: "t9" });
+  });
+
+  test("refresh() never attributes a row by a display name two teams share", () => {
+    const { svc, store } = makeService(makeFetch().fetchImpl);
+    store.save([
+      { id: "5", contestId: CONTEST, problemLabel: "E", teamName: "联队", location: null, status: "pending", createdAt: "x", balloonId: null },
+    ]);
+
+    // Two teams share the display name: there is no unambiguous answer, so the
+    // row stays unattributed (null → super-only) instead of being handed to
+    // whichever team happens to come first in the sync.
+    svc.refresh([
+      { id: "t1", name: "联队", location: { description: "A-101" } },
+      { id: "t2", name: "联队", location: { description: "B-202" } },
+    ]);
+    const row = svc.list()[0];
+    expect(row.teamId ?? null).toBeNull();
+    expect(row.teamName).toBe("联队");
+    expect(row.location).toBeNull();
+  });
+
+  test("refresh() backfills a unique name match but never overwrites a known teamId", () => {
+    const { svc, store } = makeService(makeFetch().fetchImpl);
+    store.save([
+      // No teamId: a unique name is the only evidence there is, so backfill it.
+      { id: "5", contestId: CONTEST, problemLabel: "E", teamName: "Unique Name", location: null, status: "pending", createdAt: "x", balloonId: null },
+      // Known teamId t2, but its stale name equals another team's name. DOMjudge
+      // said which team the balloon belongs to; a name match must neither
+      // replace it nor relabel the row through the wrong team.
+      { id: "6", contestId: CONTEST, problemLabel: "F", teamName: "Team One", teamId: "t2", location: null, status: "pending", createdAt: "x", balloonId: null },
+    ]);
+
+    svc.refresh([
+      { id: "t1", name: "Team One", location: { description: "A-101" } },
+      { id: "t2", name: "Real Two", location: { description: "B-202" } },
+      { id: "t9", name: "Unique Name", location: { description: "C-303" } },
+    ]);
+
+    const byId = (id: string) => svc.list().find((t) => t.id === id);
+    expect(byId("5")?.teamId).toBe("t9");
+    expect(byId("5")?.teamName).toBe("Unique Name");
+    expect(byId("5")?.location).toBe("C-303");
+    expect(byId("6")?.teamId).toBe("t2");
+    // Left for the next poll (which relabels from the id), not re-attributed by
+    // the name it happens to carry.
+    expect(byId("6")?.teamName).toBe("Team One");
+    expect(byId("6")?.location).toBeNull();
+  });
+
+  test("a new task records the DOMjudge team id for org scoping", async () => {
+    const fake = makeFetch(balloonsWithOneDone);
+    const { svc } = makeService(fake.fetchImpl);
+    await svc.pollOnce();
+    const byId = (id: string) => svc.list().find((t) => t.id === id);
+    expect(byId("7")?.teamId).toBe("t1");
+    expect(byId("9")?.teamId).toBe("t2");
+  });
+
+  test("a row written before teamId existed is backfilled by the next poll", async () => {
+    // `teamName` matches, but no team id was ever stored: the row is counted
+    // as super-only until this poll writes the id DOMjudge itself reports.
+    const { svc, store } = makeService(makeFetch(balloonsWithOneDone).fetchImpl);
+    store.save([
+      {
+        id: "7",
+        contestId: CONTEST,
+        problemLabel: "A",
+        teamName: "Team One",
+        location: "A-101",
+        status: "pending",
+        createdAt: "x",
+        balloonId: 7,
+      },
+    ]);
+
+    // One backfilled row plus the newly created balloon 9.
+    expect(await svc.pollOnce()).toBe(2);
+    expect(svc.list().find((t) => t.id === "7")?.teamId).toBe("t1");
+    // Stable: a second poll with nothing changed writes nothing.
+    expect(await svc.pollOnce()).toBe(0);
   });
 
   test("a team rename arrives with the next poll", async () => {
@@ -1250,6 +1330,89 @@ describe("BalloonService reconfigure (settings hot reload)", () => {
     expect(svc.list()).toEqual([]);
     svc.stop();
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("BalloonService contest scoping", () => {
+  const live: BalloonTask = {
+    id: "7",
+    contestId: CONTEST,
+    problemLabel: "A",
+    teamName: "Team One",
+    teamId: "t1",
+    location: "A-101",
+    status: "pending",
+    createdAt: "x",
+    balloonId: 7,
+  };
+  const foreign: BalloonTask = {
+    id: "42",
+    contestId: "other-contest",
+    problemLabel: "B",
+    teamName: "Team Two",
+    teamId: "t2",
+    location: "B-202",
+    status: "delivered",
+    createdAt: "x",
+    balloonId: 42,
+  };
+
+  test("list() returns only the live contest's rows, even if the store holds another contest's", () => {
+    const { svc, store } = makeService(makeFetch().fetchImpl);
+    // Written behind the service's back (an older data dir, a hand edit): the
+    // read must not count it, or the overview would show another contest's
+    // balloons as this one's.
+    store.save([live, foreign]);
+    expect(svc.list().map((t) => t.id)).toEqual(["7"]);
+    expect(svc.list("delivered")).toEqual([]);
+    expect(svc.list("pending").map((t) => t.id)).toEqual(["7"]);
+  });
+
+  test("list() returns nothing while no contest is configured", () => {
+    const { svc, store } = makeService(makeFetch().fetchImpl, undefined, { contestId: "" });
+    store.save([foreign]);
+    expect(svc.list()).toEqual([]);
+  });
+
+  test("reconfigure onto another contest prunes the previous contest's rows", () => {
+    const dir = mkdtempSync(join(tmpdir(), "balloon-scope-"));
+    const recorder = makeRecorder();
+    const store = new JsonStore<BalloonTask[]>(join(dir, "balloon-tasks.json"), []);
+    store.save([live]);
+    const svc = new BalloonService({
+      client: makeClient(makeFetch().fetchImpl),
+      store,
+      bus: new SseBus(),
+      contestId: CONTEST,
+      pollIntervalSeconds: 30,
+      teams: TEAMS,
+      schedule: () => {},
+      logger: recorder.logger,
+    });
+
+    svc.reconfigure({ contestId: "c2", pollIntervalSeconds: 30 });
+
+    expect(store.load()).toEqual([]);
+    const pruned = recorder.calls.info.filter((c: unknown[]) => String(c[0]).includes("已丢弃"));
+    expect(pruned).toHaveLength(1);
+    expect(String(pruned[0][0])).toContain("c2");
+    svc.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a poll never lets a foreign row with the same balloon id absorb the live balloon", async () => {
+    const fake = makeFetch([{ balloonid: 7, teamid: "t1", contestproblem: { label: "A" }, done: false }]);
+    const { svc, store } = makeService(fake.fetchImpl);
+    // Same balloon id, different contest: DOMjudge ids are only unique within
+    // an instance/contest, so the old row must not be mistaken for this poll's.
+    store.save([{ ...foreign, id: "7", balloonId: 7 }]);
+
+    await svc.pollOnce();
+
+    const rows = store.load();
+    expect(rows.filter((t) => t.id === "7")).toHaveLength(1);
+    expect(rows.find((t) => t.id === "7")).toMatchObject({ contestId: CONTEST, status: "pending" });
+    expect(svc.list().map((t) => t.id)).toEqual(["7"]);
   });
 });
 
