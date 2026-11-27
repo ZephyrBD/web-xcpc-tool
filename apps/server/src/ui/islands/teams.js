@@ -118,7 +118,7 @@
       resetCode: function (row) {
         var self = this;
         if (this.savingCode || this.resettingPassword) return;
-        ElMessageBox.confirm(
+        ElementPlus.ElMessageBox.confirm(
           "将为队伍「" + (row.name || row.id) + "」重置识别码，旧识别码立即失效。",
           "重置识别码",
           { type: "warning", confirmButtonText: "重置", cancelButtonText: "取消" },
@@ -217,7 +217,7 @@
           return;
         }
         if (accounts.length === 1) {
-          ElMessageBox.confirm(
+          ElementPlus.ElMessageBox.confirm(
             "将重置队伍「" + (row.name || row.id) + "」账号 " + accounts[0].username + " 的密码，新密码立即在 DOMjudge 生效。",
             "重置密码",
             { type: "warning", confirmButtonText: "重置", cancelButtonText: "取消" },
@@ -453,7 +453,7 @@
               (mode === "full"
                 ? "全部重置会覆盖现有的识别码与密码。"
                 : "增量补齐只处理缺失的识别码和密码。");
-            return ElMessageBox.confirm(text, label, {
+            return ElementPlus.ElMessageBox.confirm(text, label, {
               type: mode === "full" ? "warning" : "info",
               confirmButtonText: "执行",
               cancelButtonText: "取消",

@@ -236,7 +236,7 @@
           this.purge.error = "请输入「清空」两个字以确认";
           return;
         }
-        ElMessageBox.confirm(
+        ElementPlus.ElMessageBox.confirm(
           "将清空队伍、账号、识别码、登录记录、登录审批、气球、打印记录与网关日志，并解除比赛 ID 锁定。此操作不可撤销。",
           "清空比赛数据",
           { type: "warning", confirmButtonText: "清空", cancelButtonText: "取消" },

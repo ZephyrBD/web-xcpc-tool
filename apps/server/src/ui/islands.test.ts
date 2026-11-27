@@ -72,8 +72,6 @@ function evaluateIsland(name: string): IslandOptions {
     Vue: globals.Vue,
     ElementPlus: globals.ElementPlus,
     ElementPlusLocaleZhCn: globals.ElementPlusLocaleZhCn,
-    ElMessageBox: globals.ElMessageBox,
-    ElMessage: globals.ElMessage,
     fetch: globals.fetch,
     navigator: globals.navigator,
     window: globals.window,
@@ -85,10 +83,12 @@ function evaluateIsland(name: string): IslandOptions {
       return { use: () => undefined, mount: () => undefined };
     },
   };
-  globals.ElementPlus = {};
+  // The real UMD build exposes the message box on the namespace
+  // (`ElementPlus.ElMessageBox`); it is NOT a window global. Stubbing the bare
+  // name here would let an island that calls `ElMessageBox` directly pass the
+  // whole suite and then throw `ElMessageBox is not defined` in a browser.
+  globals.ElementPlus = { ElMessageBox: { confirm: () => Promise.reject("cancel") } };
   globals.ElementPlusLocaleZhCn = {};
-  globals.ElMessageBox = { confirm: () => Promise.reject("cancel") };
-  globals.ElMessage = { success: () => undefined, warning: () => undefined };
   try {
     const file = assetPathOf(name);
     if (file === null) throw new Error(`${name} is not registered`);
@@ -119,9 +119,8 @@ function instanceOf(options: IslandOptions): Record<string, unknown> {
 /** Confirm/message globals a method touches at call time, restored after it. */
 function withBrowserGlobals<T>(run: () => T): T {
   const globals = globalThis as unknown as Record<string, unknown>;
-  const saved = { ElMessageBox: globals.ElMessageBox, ElMessage: globals.ElMessage };
-  globals.ElMessageBox = { confirm: () => Promise.reject("cancel") };
-  globals.ElMessage = { success: () => undefined, warning: () => undefined };
+  const saved = { ElementPlus: globals.ElementPlus };
+  globals.ElementPlus = { ElMessageBox: { confirm: () => Promise.reject("cancel") } };
   try {
     return run();
   } finally {
@@ -187,13 +186,11 @@ function installManagerGlobals(stubs: {
 }): () => void {
   const globals = globalThis as unknown as Record<string, unknown>;
   const saved = {
-    ElMessageBox: globals.ElMessageBox,
-    ElMessage: globals.ElMessage,
+    ElementPlus: globals.ElementPlus,
     location: globals.location,
     navigator: globals.navigator,
   };
-  globals.ElMessageBox = stubs.box ?? { confirm: () => Promise.reject("cancel") };
-  globals.ElMessage = { success: () => undefined, warning: () => undefined };
+  globals.ElementPlus = { ElMessageBox: stubs.box ?? { confirm: () => Promise.reject("cancel") } };
   globals.location = { origin: stubs.origin ?? "https://ct.example" };
   const clipboard = stubs.clipboard ?? "ok";
   globals.navigator =

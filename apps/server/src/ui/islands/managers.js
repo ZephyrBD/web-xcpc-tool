@@ -345,7 +345,7 @@
         if (!manager) return;
         var epoch = this.detailEpoch;
         this.detail.error = "";
-        ElMessageBox.prompt("输入新密码（至少 6 位）", "修改密码", {
+        ElementPlus.ElMessageBox.prompt("输入新密码（至少 6 位）", "修改密码", {
           confirmButtonText: "保存",
           cancelButtonText: "取消",
           inputType: "password",
@@ -377,7 +377,7 @@
         var username = manager.username;
         var epoch = this.detailEpoch;
         this.detail.error = "";
-        ElMessageBox.confirm(
+        ElementPlus.ElMessageBox.confirm(
           "将为管理员「" + username + "」重置识别 Token，旧 Token 立即失效。",
           "重置识别 Token",
           { type: "warning", confirmButtonText: "重置", cancelButtonText: "取消" },
