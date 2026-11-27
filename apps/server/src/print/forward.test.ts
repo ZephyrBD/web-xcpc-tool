@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { Hono } from "hono";
 import { loadConfig, type Config } from "../config";
 import { TeamDirectory, type TeamRecord } from "../directory/teams";
+import type { Manager } from "../managers/store";
 import { handlePrintSubmit, PrintLog, type PrintRow } from "./forward";
 
 let dataDir: string;
@@ -43,6 +44,21 @@ function makeTeams(): TeamDirectory {
 
 type ForwardCall = { url: string; body: FormData };
 
+/** One org-admin record; `printForwardUrl` defaults to "count only". */
+function manager(overrides: Partial<Manager> & Pick<Manager, "username">): Manager {
+  return {
+    passwordHash: "x",
+    role: "org",
+    orgIds: ["o1"],
+    enabled: true,
+    mustChangePassword: false,
+    tokenSha256: "x",
+    createdAt: new Date(0).toISOString(),
+    printForwardUrl: "",
+    ...overrides,
+  };
+}
+
 /**
  * Minimal app around the handler: createApp's own print wiring is exercised by
  * server.test.ts, while this suite needs to observe `fetchImpl` and the log.
@@ -51,6 +67,8 @@ function makeApp(opts: {
   token?: string;
   forwardUrl?: string;
   respond?: () => Response;
+  /** Accounts the router sees; empty means every print is uncovered. */
+  managers?: Manager[];
   /** Replaces the default stub, e.g. to honour the abort signal or stall. */
   fetchImpl?: typeof fetch;
   /** Test seam for the handler's forward timeout. */
@@ -59,6 +77,7 @@ function makeApp(opts: {
   const log = new PrintLog(join(dataDir, "print-log.json"));
   const teams = makeTeams();
   const cfg = baseCfg(opts.token ?? "secret", opts.forwardUrl ?? "");
+  const managers = opts.managers ?? [];
   const calls: ForwardCall[] = [];
   const fetchImpl =
     opts.fetchImpl ??
@@ -74,6 +93,7 @@ function makeApp(opts: {
       cfg: () => cfg,
       teams,
       log,
+      managers: () => managers,
       fetchImpl,
       forwardTimeoutMs: opts.forwardTimeoutMs,
     }),
@@ -162,6 +182,105 @@ test("without forwardUrl it counts and does not call upstream", async () => {
   expect(await res.json()).toEqual({ ok: true });
   expect(calls).toEqual([]);
   expect(log.list()[0]!.forwarded).toBe(false);
+});
+
+test("the forward is a single manual-redirect POST", async () => {
+  const seen: RequestInit[] = [];
+  const { app } = makeApp({
+    managers: [manager({ username: "college", printForwardUrl: "http://college.test/p" })],
+    fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(init ?? {});
+      return new Response("ok");
+    }) as typeof fetch,
+  });
+  await submit(app);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.redirect).toBe("manual");
+  expect(seen[0]!.method).toBe("POST");
+});
+
+test("a covering manager's address wins over the global default", async () => {
+  const { app, log, calls } = makeApp({
+    forwardUrl: "http://global.test/print/fallback",
+    managers: [manager({ username: "college", printForwardUrl: "http://college.test/print/own" })],
+  });
+  await submit(app);
+  expect(calls.map((call) => call.url)).toEqual(["http://college.test/print/own"]);
+  expect(log.list()[0]).toMatchObject({
+    forwarded: true,
+    route: "manager",
+    manager: "college",
+    orgId: "o1",
+  });
+});
+
+test("a covering manager without an address counts and never uses the global default", async () => {
+  const { app, log, calls } = makeApp({
+    forwardUrl: "http://global.test/print/fallback",
+    managers: [manager({ username: "college", printForwardUrl: "" })],
+  });
+  const res = await submit(app);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ ok: true });
+  expect(calls).toEqual([]);
+  expect(log.list()[0]).toMatchObject({
+    forwarded: false,
+    route: "hold",
+    manager: "college",
+  });
+});
+
+test("an uncovered print uses the global default", async () => {
+  const { app, log, calls } = makeApp({
+    forwardUrl: "http://global.test/print/fallback",
+    // Covers another organisation, so this print has no owner.
+    managers: [manager({ username: "other", orgIds: ["o2"], printForwardUrl: "http://other.test/p" })],
+  });
+  await submit(app);
+  expect(calls.map((call) => call.url)).toEqual(["http://global.test/print/fallback"]);
+  expect(log.list()[0]).toMatchObject({ forwarded: true, route: "default", manager: null });
+});
+
+test("a disabled manager and a super never cover an organisation", async () => {
+  for (const account of [
+    manager({ username: "gone", enabled: false, printForwardUrl: "http://gone.test/p" }),
+    manager({ username: "root", role: "super", orgIds: [], printForwardUrl: "http://root.test/p" }),
+  ]) {
+    const { app, log, calls } = makeApp({
+      forwardUrl: "http://global.test/print/fallback",
+      managers: [account],
+    });
+    await submit(app);
+    expect(calls.map((call) => call.url)).toEqual(["http://global.test/print/fallback"]);
+    expect(log.list().at(-1)).toMatchObject({ route: "default", manager: null });
+  }
+});
+
+test("two address-carrying managers on one org count only, never guess", async () => {
+  const { app, log, calls } = makeApp({
+    forwardUrl: "http://global.test/print/fallback",
+    managers: [
+      manager({ username: "east", printForwardUrl: "http://east.test/p" }),
+      manager({ username: "west", printForwardUrl: "http://west.test/p" }),
+    ],
+  });
+  const res = await submit(app);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ ok: true });
+  expect(calls).toEqual([]);
+  expect(log.list()[0]).toMatchObject({ forwarded: false, route: "conflict", manager: null });
+});
+
+test("several covering managers with one address forward to that one", async () => {
+  const { app, log, calls } = makeApp({
+    managers: [
+      manager({ username: "east", printForwardUrl: "" }),
+      manager({ username: "west", printForwardUrl: "http://west.test/p" }),
+    ],
+  });
+  await submit(app);
+  expect(calls.map((call) => call.url)).toEqual(["http://west.test/p"]);
+  expect(log.list()[0]).toMatchObject({ forwarded: true, route: "manager", manager: "west" });
 });
 
 test("forwards CodeHandler field names and infers lang from the extension", async () => {

@@ -143,6 +143,14 @@
         if (!Number.isFinite(ms)) return iso || "—";
         return new Date(ms).toLocaleString("zh-CN", { hour12: false });
       },
+      /** "已转发 · 管理员" / "仅计数 · 管理员" / "已转发 · 默认" / "仅计数". */
+      printTag: function (row) {
+        if (row.route === "conflict") return "仅计数 · 归属冲突";
+        var label = row.forwarded ? "已转发" : "仅计数";
+        if (row.manager) return label + " · " + row.manager;
+        if (row.forwarded) return label + " · 默认";
+        return label;
+      },
     },
     template:
       '<div class="overview">' +
@@ -212,9 +220,9 @@
       '<el-table-column label="时间" width="170">' +
       '<template #default="scope">{{ timeOf(scope.row.at) }}</template>' +
       "</el-table-column>" +
-      '<el-table-column label="转发" width="100">' +
+      '<el-table-column label="转发" width="160">' +
       '<template #default="scope">' +
-      '<el-tag :type="scope.row.forwarded ? \'success\' : \'info\'" size="small">{{ scope.row.forwarded ? "已转发" : "仅计数" }}</el-tag>' +
+      '<el-tag :type="scope.row.forwarded ? \'success\' : \'info\'" size="small">{{ printTag(scope.row) }}</el-tag>' +
       "</template>" +
       "</el-table-column>" +
       "</el-table>" +

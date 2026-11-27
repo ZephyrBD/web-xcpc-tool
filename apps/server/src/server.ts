@@ -9,6 +9,7 @@ import { changeOwnPassword, renderShell } from "./ui/shell";
 import { SseBus } from "./sse/bus";
 import { teamRoleAccounts, verifyTeamCode, type VerifyResult } from "./domjudge/verify";
 import { handlePrintSubmit, PrintLog } from "./print/forward";
+import { normalizePrintForwardUrl, printForwardConflicts, MAX_PRINT_FORWARD_URL, type PrintConflict } from "./print/route";
 import type { BalloonService, BalloonTask } from "./balloon/service";
 import { DjClient } from "./domjudge/client";
 import { SecretBox, ensureKeyFile } from "./store/secretbox";
@@ -422,7 +423,9 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
 
   // Print submission from DOMjudge (script/print.sh): counted, optionally
   // forwarded to an xcpc-tools CodeHandler. No PDF, no print queue.
-  app.post("/print", (c) => handlePrintSubmit(c, { cfg, teams: teamsDir, log: printLog }));
+  app.post("/print", (c) =>
+    handlePrintSubmit(c, { cfg, teams: teamsDir, log: printLog, managers: () => managers.list() }),
+  );
 
   /**
    * The manager behind the browser's admin cookie, or null when the cookie is
@@ -502,7 +505,11 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
       page: "me",
       title: "我的",
       manager,
-      data: { username: manager.username, role: manager.role },
+      data: {
+        username: manager.username,
+        role: manager.role,
+        printForwardUrl: manager.printForwardUrl,
+      },
     });
   });
 
@@ -673,6 +680,44 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
     const reset = managers.resetToken(currentManager(c).username);
     if (!reset) return c.json({ error: "manager not found" }, 404);
     return c.json({ token: reset.token });
+  });
+
+  /**
+   * The caller's own print-forward address. Only an org manager takes part in
+   * print routing (it owns the organisations the print directory reports), so a
+   * super is refused rather than given a field that would never be consulted.
+   */
+  app.put(`${MANAGE_API_PREFIX}/me/print`, async (c) => {
+    const manager = currentManager(c);
+    if (manager.role !== "org") {
+      return c.json(
+        { error: "超级管理员不参与打印转发，转发地址只属于组织管理员", reason: "super-print-url" },
+        400,
+      );
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!isPlainObject(body) || !Object.hasOwn(body, "forwardUrl")) {
+      return c.json({ error: "请求格式不正确", reason: "bad-body" }, 400);
+    }
+    const unknown = Object.keys(body).filter((key) => key !== "forwardUrl");
+    if (unknown.length > 0) {
+      return c.json(
+        { error: `不支持修改的字段：${unknown.join("、")}`, reason: "bad-field" },
+        400,
+      );
+    }
+    const parsed = normalizePrintForwardUrl(body.forwardUrl);
+    if (!parsed.ok) {
+      return c.json({ error: printUrlError(parsed.reason), reason: parsed.reason }, 400);
+    }
+    const conflicts = printForwardConflicts(managers.list(), {
+      ...manager,
+      printForwardUrl: parsed.url,
+    });
+    if (conflicts.length > 0) return c.json(printConflictBody(conflicts), 409);
+    const updated = managers.update(manager.username, { printForwardUrl: parsed.url });
+    if (!updated) return c.json({ error: "管理员不存在" }, 404);
+    return c.json({ manager: managerRow(updated) });
   });
 
   app.get(`${MANAGE_API_PREFIX}/balloon-tasks`, (c) => {
@@ -939,6 +984,8 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
     mustChangePassword: boolean;
     createdAt: string;
     hasToken: boolean;
+    /** Own CodeHandler address; empty means "count only". Always empty for a super. */
+    printForwardUrl: string;
   };
 
   const managerRow = (account: Manager): ManagerRow => ({
@@ -951,6 +998,7 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
     mustChangePassword: account.mustChangePassword,
     createdAt: account.createdAt,
     hasToken: account.tokenSha256 !== "",
+    printForwardUrl: account.printForwardUrl,
   });
 
   /** True for a body keyed by an object (the only shape PATCH accepts). */
@@ -966,7 +1014,24 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
    * refused rather than ignored: the account name is immutable by design and a
    * silently dropped field would look like a successful edit in the UI.
    */
-  const patchKeys = new Set(["password", "orgIds", "enabled"]);
+  const patchKeys = new Set(["password", "orgIds", "enabled", "printForwardUrl"]);
+
+  /** Chinese message for one rejected forward URL. */
+  const printUrlError = (reason: "not-a-string" | "too-long" | "invalid"): string => {
+    if (reason === "not-a-string") return "转发地址必须是字符串";
+    if (reason === "too-long") return `转发地址不能超过 ${MAX_PRINT_FORWARD_URL} 字符`;
+    return "转发地址必须是 http:// 或 https:// 开头的合法地址（留空表示只计数）";
+  };
+
+  /** 409 body for a print target overlap: which org, and who already holds it. */
+  const printConflictBody = (conflicts: PrintConflict[]) => {
+    const first = conflicts[0]!;
+    return {
+      error: `组织 ${first.orgId} 的打印已由管理员「${first.other}」配置转发地址；同一组织只能有一个转发目标`,
+      reason: "print-conflict",
+      conflicts,
+    };
+  };
 
   /**
    * Every managers route is super-only, page included (the page redirects, the
@@ -1039,7 +1104,12 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
       );
     }
 
-    const patch: { password?: string; orgIds?: string[]; enabled?: boolean } = {};
+    const patch: {
+      password?: string;
+      orgIds?: string[];
+      enabled?: boolean;
+      printForwardUrl?: string;
+    } = {};
     if (body.password !== undefined) {
       // The store would silently keep the old hash; the caller must see why.
       if (typeof body.password !== "string" || body.password.length < MIN_PASSWORD_LENGTH) {
@@ -1068,6 +1138,35 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
         return c.json({ error: "不能停用当前登录的账号", reason: "self-disable" }, 400);
       }
       patch.enabled = body.enabled;
+    }
+    if (body.printForwardUrl !== undefined) {
+      const parsed = normalizePrintForwardUrl(body.printForwardUrl);
+      if (!parsed.ok) {
+        return c.json({ error: printUrlError(parsed.reason), reason: parsed.reason }, 400);
+      }
+      // A super never forwards, so a non-empty address is meaningless; clearing
+      // a value a hand-edited store left behind is still allowed.
+      if (target.role === "super" && parsed.url !== "") {
+        return c.json(
+          {
+            error: "超级管理员不参与打印转发，转发地址只属于组织管理员",
+            reason: "super-print-url",
+          },
+          400,
+        );
+      }
+      patch.printForwardUrl = parsed.url;
+    }
+
+    // Scope, enabled and the URL can each start or end an overlap, so the check
+    // runs on the record the patch would produce, before anything is written.
+    // A patch that touches none of them (a password reset, say) is never blocked
+    // by an overlap a hand-edited store already holds.
+    const touchesRouting =
+      patch.printForwardUrl !== undefined || patch.orgIds !== undefined || patch.enabled !== undefined;
+    if (touchesRouting) {
+      const conflicts = printForwardConflicts(managers.list(), { ...target, ...patch });
+      if (conflicts.length > 0) return c.json(printConflictBody(conflicts), 409);
     }
 
     const updated = managers.update(target.username, patch);

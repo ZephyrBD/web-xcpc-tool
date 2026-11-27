@@ -24,6 +24,7 @@ function managerOf(username: string, role: Manager["role"], mustChangePassword =
     mustChangePassword,
     tokenSha256: "0".repeat(64),
     createdAt: new Date(0).toISOString(),
+    printForwardUrl: "",
   };
 }
 

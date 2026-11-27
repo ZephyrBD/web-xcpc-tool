@@ -29,6 +29,7 @@ CI (`.github/workflows/ci.yml`) runs exactly `bun install --frozen-lockfile`, `b
 - Admin pages are server-rendered HTML plus a Vue "island" script; no CDN, no runtime `node_modules` reads, no imports inside island scripts. `src/ui/islands.test.ts` fails when a page lacks a registered asset or an asset has no page.
 - Every admin JSON route lives under `/wxt/manage/api/v2/*`; page routes under `/wxt/manage/*`. `MANAGE_API_PREFIX` is the one constant. Mutating routes need `requireSuper` unless an org admin is meant to use them, and the auth middleware applies the same-origin check.
 - Tests are behavior-level: request through `createApp`, assert the response and the store, not internal calls.
+- Scope-filter fixtures use the DOMjudge wire shape — `team_ids`, `team_id`, `organization_id`, `group_ids`, `balloonid` — never a DTO's camelCase spelling. A fixture with an invented key passes while the real payload leaks (the awards filter did exactly that).
 - Secrets never leave the server: no password or print token in any response body (mask them), none in `#page-data`, none in logs (the logger has a secret registry).
 
 ## Configuration & runtime quirks
@@ -37,14 +38,15 @@ CI (`.github/workflows/ci.yml`) runs exactly `bun install --frozen-lockfile`, `b
 - Everything except `port` and `jwt.secret` is hot-reloaded through `ConfigStore`; those two are bound at process start.
 - `balloon.contestId` is write-once: `assertContestIdMutable` allows the same value, rejects a different one, and only a data purge clears it.
 - Stored password fields are AES-256-GCM through `SecretBox`, keyed by `data/secret.key`. Losing that file invalidates every stored account password.
-- The print endpoint `/wxt/print` only records a count (and optionally forwards to `print.forwardUrl`); this tool never prints and never generates PDFs.
+- The print endpoint `/wxt/print` only records a count, then forwards to the covering manager's `printForwardUrl` (organisation owner first) or, for an uncovered print, to `print.forwardUrl`; this tool never prints and never generates PDFs.
 
 ## Where things live (`apps/server`)
 
-- `managers/` — admin accounts: bcrypt hash, sha256 identification token, role (`super`/`org`), org scope, `enabled`, `mustChangePassword`. The anti-lockout guard is in `update`: it refuses a patch that would leave zero enabled supers.
+- `managers/` — admin accounts: bcrypt hash, sha256 identification token, role (`super`/`org`), org scope, `enabled`, `mustChangePassword`, `printForwardUrl`. The anti-lockout guard is in `update`: it refuses a patch that would leave zero enabled supers.
 - `directory/` — the DOMjudge mirror: `teams.ts`, `accounts.ts` (keyed `teamId`+`username`), `orgs.ts`, `groups.ts`, `contests.ts`, `sync.ts` (`syncDirectory` pulls every mirror in one pass and reports counts).
 - `domjudge/` — `client.ts` (upstream API), `proxy.ts` (page traffic + `/login` xheaders injection), `verify.ts` (team-code login, account picker, `teamRoleAccounts`).
-- `gateway/` — the `/wxt/{manager}/{token}/...` passthrough: path shapes, token resolution (URL segment → `Authorization` → `Cookie`), header stripping, upstream credential injection, per-call audit.
+- `gateway/` — the `/wxt/{manager}/{token}/...` proxy: path shapes, token resolution (URL segment → `Authorization` → `Cookie`), header stripping, upstream credential injection, per-call audit. `scope.ts` holds the org route policy and payload filters; `handleGateway` relays `role: "super"` untouched and runs `runScoped` for every other role (fail-closed 403/404/502, balloon done/undone the only write).
+- `print/` — `forward.ts` (`/wxt/print`: token check, count first, forward second) and `route.ts` (organisation → manager → URL, global fallback, overlap detection).
 - `admin/` — JSON API handlers: auth (`requireAdmin`/`requireSuper`, same-origin), settings, purge, team actions, login history.
 - `ui/` — `shell.ts` (page HTML + nav), `assets.ts` (embedded asset whitelist), `islands/` (one browser script per page).
 - `store/` — `JsonStore` (atomic writes), `SecretBox`, data-dir helpers, logger.

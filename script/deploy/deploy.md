@@ -8,7 +8,7 @@ Web XCPC Tool 是**单个 Bun 进程**，没有数据库、不需要 nginx、也
 |---|---|
 | `/wxt/manage/*` | 管理台页面与 `/wxt/manage/api/v2/*` 接口 |
 | `/wxt/public/*`、`/wxt/print` | 队伍码登录、队伍选择、打印回调 |
-| `/wxt/{管理员账号}/{识别Token}/...` | DOMjudge 全量透传给下游的网关 |
+| `/wxt/{管理员账号}/{识别Token}/...` | 按管理员角色分流的 DOMjudge 网关：`super` 原样转发，`org` 只返回本组织数据 |
 | `/`（除 `/wxt` 外全部） | DOMjudge 页面流量的反向代理 |
 
 组织维度的运维手册（令牌、下游 URL、打印、角色分工）见 `docs/operators/org-gateway.md`。
@@ -107,7 +107,7 @@ cd apps/server && bun run compile     # 输出 dist/web-xcpc-tool(.exe)
 | `domjudge.adminUser` / `domjudge.adminPassword` | DOMjudge 管理员凭据（对应 `etc/restapi.secret`），网关、同步、气球轮询都用它。**下游永远拿不到这对凭据** |
 | `domjudge.timeoutSeconds` | DOMjudge API 请求超时秒数，默认 `10`；官方 demo 等慢站点建议调大（如 `65`） |
 | `print.token` | 打印回调校验令牌（`org.domjudge.print-token` 头）。**全站一个**，不按管理员分流 |
-| `print.forwardUrl` | 可选。填了就把打印提交转发给一个外部 CodeHandler；留空＝只计数 |
+| `print.forwardUrl` | 可选。**默认转发地址（兜底）**：只接收没有归属管理员的打印（队伍未知、队伍没有组织、组织未分配管理员）。已归属某个组织管理员的打印不会走到这里——管理员在「我的」里填了自己的 `printForwardUrl` 就发给它，留空就只计数。整体留空＝兜底只计数 |
 | `balloon.contestId` | 气球镜像监听的比赛 ID；**写一次即锁定**，见下文 |
 | `balloon.pollIntervalSeconds` | 气球轮询间隔秒数，默认 `30` |
 | `teamLogin.start` / `teamLogin.end` | 队伍码登录时段（ISO 时间，留空不限）；时段外走管理员审批 |
@@ -121,7 +121,8 @@ cd apps/server && bun run compile     # 输出 dist/web-xcpc-tool(.exe)
 管理台「设置」页保存后是**热生效**的：服务端只读内存中的运行时配置，每次请求都取最新值。下列改动**不用重启**：
 
 - `domjudge` 整段（Base URL、管理员账号、超时秒数）；
-- `print.token` 与 `print.forwardUrl`；
+- `print.token` 与 `print.forwardUrl`（后者只是无归属打印的兜底）；
+- 各管理员的 `printForwardUrl`（存在 `managers.json`，每次打印提交都重读，保存即生效）；
 - `teamLogin.start` / `teamLogin.end`（立即影响 `/wxt/public/verify`）；
 - `balloon.contestId` / `balloon.pollIntervalSeconds`（按新值重新排期）。
 
@@ -247,15 +248,16 @@ powershell -File script/deploy/start.ps1     # Windows
 4. DOMjudge 管理端把队伍进站/外链 BaseURL 指向本工具站点根路径 `http://<host>:<port>/`（除 `/wxt` 外的路径都反代到 DOMjudge）。
 5. 「管理员」页新建一个组织管理员，勾选组织，**抄下识别 Token**（只显示一次），把 `/wxt/{账号}/{Token}/` 交给下游；用 `curl` 打一次 `…/api/v4/contests` 确认 200。
 6. 「队伍码」页生成/投屏队伍码；用一台队伍机器在 `/wxt/public/verify` 输码登录（多账号队伍会看到选择页）。
-7. 打印：DOMjudge 的 `print_command` 指向 `script/print.sh`（`PRINT_API`、`API_TOKEN` 改成你的部署值），提交一次，确认「总览」的打印计数 +1 且**没有出纸**；需要转发时在「设置」页填 `forwardUrl`。
+7. 打印：DOMjudge 的 `print_command` 指向 `script/print.sh`（`PRINT_API`、`API_TOKEN` 改成你的部署值），提交一次，确认「总览」的打印计数 +1 且**没有出纸**；需要转发时，组织管理员在自己的「我的 → 打印转发」里填地址（超管也可在管理员详情里代填），无归属的打印才由「设置」页的默认 `forwardUrl` 兜底。
 8. 升级安装沿用旧 `data/` 时，先确认管理员账号与下游 URL 可用；需要换比赛则先「清空比赛数据」再填新 ID。
 
 ## 安全说明
 
 - 管理台登录 Cookie 未设 `Secure`：现场是受信任局域网内的纯 HTTP，加了 `Secure` 浏览器在 HTTP 下不会送达。要暴露到局域网之外，请在前面加一层 TLS 反向代理。Cookie 带 `HttpOnly` 与 `SameSite=Strict`，路径限定在 `/wxt/`。
 - 识别 Token 以 sha256 存储，明文只在新建/重置时显示一次；重置即作废旧值。
-- 网关只注入上游凭据，丢弃下游的 `Authorization`、`Cookie`、`Host`；响应体原样透传，不缓存、不裁剪组织。
+- 网关只注入上游凭据，丢弃下游的 `Authorization`、`Cookie`、`Host`；`role=super` 的响应原样透传，`role=org` 的名单/榜单/提交/气球/奖项/组别在服务端按组织裁剪，比赛与题目元数据原样放行，范围外 404、未列出的其它端点 403，失败时 502 而不是退回未过滤数据。响应不缓存。
 - DOMjudge 管理员密码只在服务端用于构造 `Authorization`，不下发给下游，也不写进日志。
+- 打印转发地址由组织管理员自己填写，等于允许他把队伍代码 `POST` 到任意 http(s) 地址（含内网）。只把组织管理员交给可信的人；转发不跟随 3xx 跳转，CodeHandler 的成功响应会原样显示在队伍的打印对话框里。
 
 ### 同源校验与 nginx
 

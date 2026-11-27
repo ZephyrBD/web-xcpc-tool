@@ -262,8 +262,10 @@
           manager: Object.assign({}, row),
           enabled: row.enabled !== false,
           orgIds: Array.isArray(row.orgIds) ? row.orgIds.slice() : [],
+          printForwardUrl: typeof row.printForwardUrl === "string" ? row.printForwardUrl : "",
           savingEnabled: false,
           savingOrgs: false,
+          savingPrint: false,
           error: "",
         };
       },
@@ -274,8 +276,10 @@
           manager: null,
           enabled: false,
           orgIds: [],
+          printForwardUrl: "",
           savingEnabled: false,
           savingOrgs: false,
+          savingPrint: false,
           error: "",
         };
       },
@@ -307,6 +311,43 @@
             if (self.detailEpoch !== epoch || !self.detail.visible) return;
             // Refused (self-disable, disabled by another tab, 403): revert.
             self.detail.enabled = manager.enabled !== false;
+            self.detail.error = messageOf(err);
+          });
+      },
+      /** The print address belongs to the account, so it saves on its own like orgs. */
+      savePrint: function () {
+        var self = this;
+        var manager = this.detail.manager;
+        if (!manager || manager.role !== "org" || this.detail.savingPrint) return;
+        var epoch = this.detailEpoch;
+        this.detail.error = "";
+        this.detail.savingPrint = true;
+        requestJson("PATCH", API + "/managers/" + encodeURIComponent(manager.username), {
+          printForwardUrl: this.detail.printForwardUrl,
+        })
+          .then(function (payload) {
+            self.detail.savingPrint = false;
+            self.error = "";
+            if (self.detailEpoch !== epoch || !self.detail.visible) return;
+            if (!payload || !payload.manager) {
+              self.detail.error = "服务器没有返回账号信息，请刷新后重试";
+              return;
+            }
+            self.detail.manager = Object.assign({}, payload.manager);
+            self.detail.printForwardUrl =
+              typeof payload.manager.printForwardUrl === "string"
+                ? payload.manager.printForwardUrl
+                : "";
+            self.announce(
+              self.detail.printForwardUrl
+                ? "已更新管理员「" + manager.username + "」的打印转发地址"
+                : "已清空管理员「" + manager.username + "」的打印转发地址",
+            );
+            self.load();
+          })
+          .catch(function (err) {
+            self.detail.savingPrint = false;
+            if (self.detailEpoch !== epoch || !self.detail.visible) return;
             self.detail.error = messageOf(err);
           });
       },
@@ -543,6 +584,13 @@
       "</el-select>" +
       '<el-button size="small" type="primary" :loading="detail.savingOrgs" @click="saveOrgs">保存组织</el-button>' +
       "</div>" +
+      '<h3 class="detail-subtitle">打印转发地址</h3>' +
+      '<div class="code-editor">' +
+      '<el-input v-model="detail.printForwardUrl" clearable placeholder="留空表示只计数、不转发"></el-input>' +
+      '<el-button size="small" type="primary" :loading="detail.savingPrint" @click="savePrint">保存地址</el-button>' +
+      "</div>" +
+      '<p class="panel-hint">本组织队伍的打印转发到这个 CodeHandler 地址；留空时只计数，<strong>不会</strong>改走全站默认地址。' +
+      "地址保存前会检查是否与另一位管理员的组织重叠。</p>" +
       "</template>" +
       '<h3 class="detail-subtitle">密码与 Token</h3>' +
       '<div class="row-actions">' +

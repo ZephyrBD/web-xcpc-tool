@@ -2,7 +2,9 @@ import type { Context } from "hono";
 import type { Config } from "../config";
 import type { TeamDirectory } from "../directory/teams";
 import { log } from "../log/logger";
+import type { Manager } from "../managers/store";
 import { JsonStore } from "../store/store";
+import { resolvePrintRoute, type PrintRoute } from "./route";
 
 /** One print submission: counted so the tool can report how much a team printed. */
 export type PrintRow = {
@@ -20,6 +22,13 @@ export type PrintRow = {
   ip: string | null;
   /** True only when the forward call succeeded. */
   forwarded: boolean;
+  /**
+   * How the submission was routed. Absent on rows written before per-manager
+   * routing existed; treat those as `forwarded ? "default" : "none"`.
+   */
+  route?: PrintRoute["kind"];
+  /** The manager the print belongs to; null for the global fallback and a conflict. */
+  manager?: string | null;
 };
 
 /** Rows kept; a contest prints a few dozen times, so this is years of history. */
@@ -97,9 +106,10 @@ function callerIp(c: Context): string | null {
 
 /**
  * DOMjudge's print_command POSTs here (script/print.sh). Every accepted
- * submission is counted; when `print.forwardUrl` is set it is also forwarded to
- * an xcpc-tools CodeHandler, whose plain-text reply is relayed to the team so
- * DOMjudge can show the print ID.
+ * submission is counted; it is forwarded only when the routing rule names an
+ * address: the covering manager's own URL, or — for a print no manager covers —
+ * the global `print.forwardUrl`. A covered org whose manager left the URL empty
+ * is counted only, never sent to the global address.
  *
  * The row is appended before the forward is attempted, so a hung, aborted or
  * crashed upstream can never lose the count; `forwarded` starts false and is
@@ -117,6 +127,8 @@ export async function handlePrintSubmit(
     cfg: () => Config;
     teams: TeamDirectory;
     log: PrintLog;
+    /** Current accounts, read per submission so scope edits apply immediately. */
+    managers: () => Manager[];
     fetchImpl?: typeof fetch;
     /** Test seam for FORWARD_TIMEOUT_MS; production always uses the default. */
     forwardTimeoutMs?: number;
@@ -152,6 +164,22 @@ export async function handlePrintSubmit(
   const filename = field("original") || file.name;
 
   const forwardUrl = cfg.print.forwardUrl.trim();
+  const route = resolvePrintRoute(deps.managers(), team?.orgId ?? null, forwardUrl);
+  const targetUrl =
+    route.kind === "manager" || route.kind === "default" ? route.url : "";
+  const owner = route.kind === "manager" ? route.manager : route.kind === "hold" ? route.manager : null;
+  if (route.kind === "conflict") {
+    log.warn(
+      "print",
+      `打印归属冲突，只计数不转发：组织 ${team?.orgId ?? "—"} 同时由 ${route.managers.join("、")} 配置了转发地址`,
+    );
+  }
+  // An unparseable default address would otherwise vanish without a trace: an
+  // operator who typed it would only see "仅计数" forever.
+  if (route.kind === "none" && forwardUrl !== "") {
+    log.warn("print", `默认转发地址无效，本次只计数：${forwardUrl}`);
+  }
+
   const at = new Date().toISOString();
   // Count before forwarding: the forward can hang, abort or fail, and the
   // submission must still be in the log afterwards.
@@ -164,11 +192,13 @@ export async function handlePrintSubmit(
     at,
     ip: callerIp(c),
     forwarded: false,
+    route: route.kind,
+    manager: owner,
   });
 
   let forwarded = false;
   let upstreamText: string | null = null;
-  if (forwardUrl !== "") {
+  if (targetUrl !== "") {
     const body = new FormData();
     // Field names pinned to xcpc-tools' CodeHandler (handler/printer.ts).
     body.set("team", teamId);
@@ -179,9 +209,13 @@ export async function handlePrintSubmit(
     // No `group`: the handler applies its own default grouping.
     body.set("file", file, filename);
     try {
-      const res = await (deps.fetchImpl ?? fetch)(forwardUrl, {
+      const res = await (deps.fetchImpl ?? fetch)(targetUrl, {
         method: "POST",
         body,
+        // Never follow a redirect: the caller's address must stay the only
+        // host this server writes a team's source to (a 3xx is a failed
+        // forward, not a hop into an internal service).
+        redirect: "manual",
         signal: AbortSignal.timeout(deps.forwardTimeoutMs ?? FORWARD_TIMEOUT_MS),
       });
       if (res.ok) {

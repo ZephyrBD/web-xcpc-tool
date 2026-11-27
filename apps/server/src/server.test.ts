@@ -796,6 +796,64 @@ describe("DoD: full verify → proxy → print → admin chain", () => {
     expect(removed.status).toBe(404);
   });
 
+  test("a print forwards to the covering manager's own URL, not the global fallback", async () => {
+    const login = makeLoginDeps(dataDir, [{ teamId: "t1", orgId: "o1" }]);
+    const managers = new ManagerStore(join(dataDir, "managers.json"));
+    const created = managers.create({
+      username: "org1",
+      password: "org1-pass",
+      role: "org",
+      orgIds: ["o1"],
+    });
+    if (!created.ok) throw new Error(`manager create failed: ${created.reason}`);
+    managers.update("org1", { printForwardUrl: "http://college.test/print/route" });
+
+    const printLog = new PrintLog(join(dataDir, "print-log.json"));
+    // The global address is configured too: the owner must still win.
+    const cfg = makeCfg();
+    cfg.print = { token: "print-tok", forwardUrl: "http://global.test/print/fallback" };
+    const app = createApp(cfg, {
+      dataDir,
+      managers,
+      printLog,
+      teamsDir: login.teamsDir,
+    });
+
+    const calls: string[] = [];
+    const globals = globalThis as unknown as { fetch: typeof fetch };
+    const saved = globals.fetch;
+    globals.fetch = (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return new Response("The code has been submitted. Code Print ID: t1#1");
+    }) as typeof fetch;
+    try {
+      const form = new FormData();
+      form.set("file", new File(["int main() { return 0; }"], "main.cpp"));
+      form.set("original", "main.cpp");
+      form.set("location", "A-101");
+      form.set("teamname", "Team One");
+      form.set("teamid", "t1");
+      const res = await app.request("/print", {
+        method: "POST",
+        headers: { "org.domjudge.print-token": "print-tok" },
+        body: form,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Code Print ID: t1#1");
+    } finally {
+      globals.fetch = saved;
+    }
+
+    expect(calls).toEqual(["http://college.test/print/route"]);
+    expect(printLog.list()[0]).toMatchObject({
+      teamId: "t1",
+      orgId: "o1",
+      forwarded: true,
+      route: "manager",
+      manager: "org1",
+    });
+  });
+
   test("verify → proxy chain works through the fixed /wxt mount", async () => {
     const login = makeLoginDeps(dataDir, [{ teamId: "icpc2" }]);
     const teamCode = login.codeOf.icpc2;

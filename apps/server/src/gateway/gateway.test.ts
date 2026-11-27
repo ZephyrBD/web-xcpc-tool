@@ -8,7 +8,8 @@ import { initLogger } from "../log/logger";
 import { ManagerStore } from "../managers/store";
 import { createApp } from "../server";
 import { GatewayAudit } from "./audit";
-import { GATEWAY_TIMEOUT_MS, gatewayTokenOf, gatewayUpstreamPath, gatewayUpstreamTarget, handleGateway } from "./gateway";
+import { GATEWAY_TIMEOUT_MS, gatewayContainedPath, gatewayTokenOf, gatewayUpstreamPath, gatewayUpstreamTarget, handleGateway } from "./gateway";
+import { parseScopedRoute } from "./scope";
 
 /** A live-looking config; only the DOMjudge block matters to the gateway. */
 function makeCfg(domjudge: Partial<Config["domjudge"]> = {}): Config {
@@ -41,14 +42,28 @@ describe("gateway path shape", () => {
     expect(Number.isFinite(GATEWAY_TIMEOUT_MS)).toBe(true);
     expect(GATEWAY_TIMEOUT_MS).toBeGreaterThan(0);
   });
+
+  test("the contained path is what both the policy and the target see", () => {
+    // Dot segments are resolved before classification, so a path cannot be
+    // filed as one route and fetched as another.
+    expect(gatewayContainedPath("/contests/../submissions")).toBe("submissions");
+    expect(gatewayContainedPath("/contests/%2e%2e/users")).toBe("users");
+    expect(gatewayContainedPath("///contests//3//teams/")).toBe("contests/3/teams");
+    expect(gatewayContainedPath("/../../etc")).toBeNull();
+    expect(parseScopedRoute(`/${gatewayContainedPath("/contests/../submissions")}`, "GET")).toEqual(
+      { kind: "denied" },
+    );
+  });
 });
 
 describe("handleGateway", () => {
   let dataDir: string;
   let managers: ManagerStore;
   let audit: GatewayAudit;
-  /** Plaintext token of the `mod` manager created for each test. */
+  /** Plaintext token of the `mod` manager created for each test (super). */
   let token: string;
+  /** Plaintext token of the `college` org manager (orgIds `["INST-01"]`). */
+  let orgToken: string;
 
   type Captured = { url: string; init: RequestInit };
   const calls: Captured[] = [];
@@ -57,9 +72,18 @@ describe("handleGateway", () => {
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), "gateway-test-"));
     managers = new ManagerStore(join(dataDir, "managers.json"));
-    const created = managers.create({ username: "mod", password: "mod-pass", role: "org", orgIds: [] });
+    // Super by default: pass-through is what the shared tests below assert.
+    const created = managers.create({ username: "mod", password: "mod-pass", role: "super", orgIds: [] });
     if (!created.ok) throw new Error(`manager create failed: ${created.reason}`);
     token = created.token;
+    const college = managers.create({
+      username: "college",
+      password: "college-pass",
+      role: "org",
+      orgIds: ["INST-01"],
+    });
+    if (!college.ok) throw new Error(`org manager create failed: ${college.reason}`);
+    orgToken = college.token;
     audit = new GatewayAudit(join(dataDir, "gateway-audit.json"));
     calls.length = 0;
     respond = () => new Response("upstream-ok", { status: 200, headers: { "content-type": "text/plain" } });
@@ -455,6 +479,564 @@ describe("handleGateway", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url.startsWith("http://dj.example/api/v4/")).toBe(true);
   });
+
+  describe("organisation scoping", () => {
+    const ROSTER = [
+      { id: "1", organization_id: "INST-01", group_ids: ["g1", "shared"], hidden: false },
+      { id: "2", organization_id: "INST-01", group_ids: ["shared"], hidden: false },
+      { id: "3", organization_id: "INST-02", group_ids: ["g2"], hidden: false },
+      { id: "4", organization_id: null, group_ids: [], hidden: false },
+    ];
+
+    const json = (body: unknown, status = 200) => Response.json(body, { status });
+    const upstreamPath = (url: string) => new URL(url).pathname.replace(/^\/api\/v4/, "");
+    const paths = () => calls.map((call) => upstreamPath(call.url));
+
+    /** Mock upstream keyed by path after `api/v4`; an unlisted path throws. */
+    const upstream = (table: Record<string, () => Response>) => {
+      respond = (url) => {
+        const path = upstreamPath(url);
+        const handler = table[path];
+        if (!handler) throw new Error(`unexpected upstream call: ${path}`);
+        return handler();
+      };
+    };
+
+    test("a super manager is relayed byte-for-byte with one upstream call", async () => {
+      const raw = JSON.stringify(ROSTER);
+      respond = () =>
+        new Response(raw, { status: 200, headers: { "content-type": "application/json" } });
+      const res = await app().request(`/mod/${token}/contests/3/teams`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(raw);
+      expect(calls).toHaveLength(1);
+      expect(paths()).toEqual(["/contests/3/teams"]);
+    });
+
+    test("contest and global team lists filter in place with no roster call", async () => {
+      upstream({ "/contests/3/teams": () => json(ROSTER), "/teams": () => json(ROSTER) });
+
+      const contest = await app().request(`/college/${orgToken}/contests/3/teams`);
+      expect(contest.status).toBe(200);
+      expect(((await contest.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        "1",
+        "2",
+      ]);
+      expect(paths()).toEqual(["/contests/3/teams"]);
+
+      calls.length = 0;
+      const global = await app().request(`/college/${orgToken}/teams`);
+      expect(global.status).toBe(200);
+      expect(((await global.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        "1",
+        "2",
+      ]);
+      expect(paths()).toEqual(["/teams"]);
+    });
+
+    test("contest and global organisation lists filter locally", async () => {
+      const ORGS = [
+        { id: "INST-01", name: "A" },
+        { id: "INST-02", name: "B" },
+      ];
+      upstream({
+        "/organizations": () => json(ORGS),
+        "/contests/3/organizations": () => json(ORGS),
+      });
+
+      for (const path of ["/organizations", "/contests/3/organizations"]) {
+        calls.length = 0;
+        const res = await app().request(`/college/${orgToken}${path}`);
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+          "INST-01",
+        ]);
+        expect(calls).toHaveLength(1);
+      }
+    });
+
+    test("a single organisation is forwarded when in scope and 404 without a call otherwise", async () => {
+      upstream({
+        "/organizations/INST-01": () => json({ id: "INST-01" }),
+        "/contests/3/organizations/INST-01/logo": () => new Response("png", { status: 200 }),
+      });
+
+      const inScope = await app().request(`/college/${orgToken}/organizations/INST-01`);
+      expect(inScope.status).toBe(200);
+      expect(await inScope.json()).toEqual({ id: "INST-01" });
+      expect(paths()).toEqual(["/organizations/INST-01"]);
+
+      calls.length = 0;
+      const out = await app().request(`/college/${orgToken}/organizations/INST-02`);
+      expect(out.status).toBe(404);
+      expect(await out.json()).toEqual({ error: "not found" });
+      expect(calls).toHaveLength(0);
+
+      const logo = await app().request(
+        `/college/${orgToken}/contests/3/organizations/INST-02/logo`,
+      );
+      expect(logo.status).toBe(404);
+      expect(calls).toHaveLength(0);
+
+      calls.length = 0;
+      const ownLogo = await app().request(
+        `/college/${orgToken}/contests/3/organizations/INST-01/logo`,
+      );
+      expect(ownLogo.status).toBe(200);
+      expect(paths()).toEqual(["/contests/3/organizations/INST-01/logo"]);
+    });
+
+    test("the scoreboard is filtered and renumbered after the roster", async () => {
+      const row = (team: string, rank: number) => ({
+        rank,
+        team_id: team,
+        score: { num_solved: 1, total_time: 100 },
+        problems: [],
+      });
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/scoreboard": () =>
+          json({
+            event_id: "e1",
+            time: "2026-11-27T10:00:00Z",
+            contest_time: "1:00:00",
+            state: { started: true },
+            rows: [row("3", 1), row("1", 3), row("2", 7), row("4", 12)],
+          }),
+      });
+
+      const res = await app().request(`/college/${orgToken}/contests/3/scoreboard`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        event_id: string;
+        state: unknown;
+        rows: Array<{ team_id: string; rank: number }>;
+      };
+      expect(body.event_id).toBe("e1");
+      expect(body.state).toEqual({ started: true });
+      expect(body.rows.map((entry) => entry.team_id)).toEqual(["1", "2"]);
+      // Upstream ranked them 3 and 7; after filtering they are 1 and 2.
+      expect(body.rows.map((entry) => entry.rank)).toEqual([1, 2]);
+      // The roster is fetched before the list it authorises.
+      expect(paths()).toEqual(["/contests/3/teams", "/contests/3/scoreboard"]);
+    });
+
+    test("submissions filter by team and single submissions are checked first", async () => {
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/submissions": () =>
+          json([
+            { id: "s1", team_id: "1" },
+            { id: "s2", team_id: "3" },
+            { id: "s3", team_id: "1" },
+          ]),
+        "/contests/3/submissions/s1": () => json({ id: "s1", team_id: "1" }),
+        "/contests/3/submissions/s2": () => json({ id: "s2", team_id: "3" }),
+        "/contests/3/submissions/s1/files": () => new Response("source", { status: 200 }),
+        "/contests/3/submissions/s2/files": () => new Response("source", { status: 200 }),
+      });
+
+      const list = await app().request(`/college/${orgToken}/contests/3/submissions`);
+      expect(list.status).toBe(200);
+      expect(((await list.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        "s1",
+        "s3",
+      ]);
+
+      calls.length = 0;
+      const own = await app().request(`/college/${orgToken}/contests/3/submissions/s1`);
+      expect(own.status).toBe(200);
+      expect(await own.json()).toEqual({ id: "s1", team_id: "1" });
+      // The prefetched single answer is reused; no second fetch of the same path.
+      expect(paths()).toEqual(["/contests/3/submissions/s1", "/contests/3/teams"]);
+
+      calls.length = 0;
+      const foreign = await app().request(`/college/${orgToken}/contests/3/submissions/s2`);
+      expect(foreign.status).toBe(404);
+      expect(paths()).toEqual(["/contests/3/submissions/s2", "/contests/3/teams"]);
+
+      calls.length = 0;
+      const foreignFiles = await app().request(
+        `/college/${orgToken}/contests/3/submissions/s2/files`,
+      );
+      expect(foreignFiles.status).toBe(404);
+      expect(paths()).not.toContain("/contests/3/submissions/s2/files");
+
+      calls.length = 0;
+      const ownFiles = await app().request(
+        `/college/${orgToken}/contests/3/submissions/s1/files`,
+      );
+      expect(ownFiles.status).toBe(200);
+      expect(await ownFiles.text()).toBe("source");
+      expect(paths()).toContain("/contests/3/submissions/s1/files");
+    });
+
+    test("balloons filter by team and the roster is fetched first", async () => {
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/balloons": () =>
+          json([
+            { balloonid: 1, teamid: 1, team: "t1", done: false },
+            { balloonid: 2, teamid: 3, team: "t3", done: false },
+            { balloonid: 3, teamid: "2", team: "t2", done: false },
+          ]),
+      });
+
+      const res = await app().request(`/college/${orgToken}/contests/3/balloons`);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as Array<{ balloonid: number }>).map((row) => row.balloonid)).toEqual(
+        [1, 3],
+      );
+      expect(paths()).toEqual(["/contests/3/teams", "/contests/3/balloons"]);
+    });
+
+    test("awards filter on team_ids and a row without it is 502", async () => {
+      // The DOMjudge wire shape: `team_ids` (as its AwardsControllerTest
+      // asserts), not the `teamIds` DTO property name and not `team_id`.
+      const awards = [
+        { id: "a1", citation: "x", team_ids: ["1", "2"] },
+        { id: "a2", citation: "y", team_ids: ["3"] },
+        { id: "a3", citation: "z", team_ids: [] },
+      ];
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/awards": () => json(awards),
+      });
+
+      const res = await app().request(`/college/${orgToken}/contests/3/awards`);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        "a1",
+        "a3",
+      ]);
+      expect(paths()).toEqual(["/contests/3/teams", "/contests/3/awards"]);
+
+      // A shape without any team key must not be "team-less, keep".
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/awards": () => json([{ id: "a1", citation: "x" }]),
+      });
+      calls.length = 0;
+      const malformed = await app().request(`/college/${orgToken}/contests/3/awards`);
+      expect(malformed.status).toBe(502);
+      expect(await malformed.json()).toEqual({ error: "upstream response not understood" });
+    });
+
+    test("groups are limited to the in-scope teams' group ids", async () => {
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/groups": () =>
+          json([
+            { id: "g1", name: "A" },
+            { id: "g2", name: "B" },
+            { id: "shared", name: "C" },
+          ]),
+        "/contests/3/groups/g1": () => json({ id: "g1", name: "A" }),
+      });
+
+      const list = await app().request(`/college/${orgToken}/contests/3/groups`);
+      expect(list.status).toBe(200);
+      expect(((await list.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        "g1",
+        "shared",
+      ]);
+
+      calls.length = 0;
+      const own = await app().request(`/college/${orgToken}/contests/3/groups/g1`);
+      expect(own.status).toBe(200);
+      expect(paths()).toEqual(["/contests/3/teams", "/contests/3/groups/g1"]);
+
+      calls.length = 0;
+      const foreign = await app().request(`/college/${orgToken}/contests/3/groups/g2`);
+      expect(foreign.status).toBe(404);
+      expect(paths()).toEqual(["/contests/3/teams"]);
+    });
+
+    test("a single team is 404 outside the slice, 200 inside, photo forwarded", async () => {
+      upstream({
+        "/teams/1": () => json({ id: "1", organization_id: "INST-01" }),
+        "/teams/3": () => json({ id: "3", organization_id: "INST-02" }),
+        "/teams/1/photo": () => new Response("jpg", { status: 200 }),
+        "/contests/3/teams/1": () => json({ id: "1", organization_id: "INST-01" }),
+        "/contests/3/teams/3": () => json({ id: "3", organization_id: "INST-02" }),
+      });
+
+      const own = await app().request(`/college/${orgToken}/teams/1`);
+      expect(own.status).toBe(200);
+      expect(await own.json()).toEqual({ id: "1", organization_id: "INST-01" });
+      expect(paths()).toEqual(["/teams/1"]);
+
+      calls.length = 0;
+      const foreign = await app().request(`/college/${orgToken}/teams/3`);
+      expect(foreign.status).toBe(404);
+      expect(paths()).toEqual(["/teams/3"]);
+
+      calls.length = 0;
+      const contestForeign = await app().request(`/college/${orgToken}/contests/3/teams/3`);
+      expect(contestForeign.status).toBe(404);
+      // The scope check used the caller's own URL; no roster call was needed.
+      expect(paths()).toEqual(["/contests/3/teams/3"]);
+
+      calls.length = 0;
+      const photo = await app().request(`/college/${orgToken}/teams/1/photo`);
+      expect(photo.status).toBe(200);
+      expect(await photo.text()).toBe("jpg");
+      expect(paths()).toEqual(["/teams/1", "/teams/1/photo"]);
+
+      calls.length = 0;
+      const foreignPhoto = await app().request(`/college/${orgToken}/teams/3/photo`);
+      expect(foreignPhoto.status).toBe(404);
+      expect(paths()).toEqual(["/teams/3"]);
+
+      // HEAD is prechecked the same way, but has no body to return.
+      calls.length = 0;
+      const headForeign = await app().request(`/college/${orgToken}/teams/3`, { method: "HEAD" });
+      expect(headForeign.status).toBe(404);
+      calls.length = 0;
+      const headOwn = await app().request(`/college/${orgToken}/teams/1`, { method: "HEAD" });
+      expect(headOwn.status).toBe(200);
+      expect(await headOwn.text()).toBe("");
+    });
+
+    test("balloon done/undone is forwarded only for an in-scope team's balloon", async () => {
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/contests/3/balloons": () =>
+          json([
+            { balloonid: 7, teamid: 1 },
+            { balloonid: 8, teamid: 3 },
+          ]),
+        "/contests/3/balloons/7/done": () => new Response("done", { status: 201 }),
+        "/contests/3/balloons/7/undone": () => new Response("undone", { status: 200 }),
+      });
+
+      for (const [id, action] of [
+        ["8", "done"],
+        ["8", "undone"],
+        ["99", "done"],
+        // Numeric equality would approve this and forward a different id.
+        ["0x7", "done"],
+      ] as const) {
+        calls.length = 0;
+        const res = await app().request(
+          `/college/${orgToken}/contests/3/balloons/${id}/${action}`,
+          { method: "POST" },
+        );
+        expect(res.status).toBe(404);
+        expect(paths()).not.toContain(`/contests/3/balloons/${id}/${action}`);
+      }
+
+      for (const action of ["done", "undone"] as const) {
+        calls.length = 0;
+        const res = await app().request(`/college/${orgToken}/contests/3/balloons/7/${action}`, {
+          method: "POST",
+        });
+        expect(res.status).toBe(action === "done" ? 201 : 200);
+        const forwarded = calls.find(
+          (call) => call.url === `http://dj.example/api/v4/contests/3/balloons/7/${action}`,
+        );
+        expect(forwarded?.init.method).toBe("POST");
+      }
+    });
+
+    test("blocked and unknown paths answer 403 without an upstream call", async () => {
+      const attempts: Array<[string, string]> = [
+        ["/users", "GET"],
+        ["/judgements", "GET"],
+        ["/contests/3/status", "GET"],
+        ["/contests/3/event-feed", "GET"],
+        ["/contests/3/scoreboard.zip", "GET"],
+        ["/contests/3/results.tsv", "GET"],
+        ["/contests/3/contest-yaml", "GET"],
+        ["/contests/3/teams/1", "PATCH"],
+        ["/contests/3/submissions", "POST"],
+        ["/contests/3/mystery", "GET"],
+      ];
+      for (const [path, method] of attempts) {
+        calls.length = 0;
+        const res = await app().request(`/college/${orgToken}${path}`, { method });
+        expect(res.status).toBe(403);
+        expect(await res.json()).toEqual({ error: "not available through this gateway" });
+        expect(calls).toHaveLength(0);
+      }
+    });
+
+    test("normalised paths keep their route and encoded separators are refused", async () => {
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/teams": () => json(ROSTER),
+      });
+
+      // Duplicate separators, a trailing slash and the optional api/v4 prefix
+      // all classify as the same route the target is built from.
+      for (const path of ["//contests//3//teams", "/api/v4/contests/3/teams"]) {
+        calls.length = 0;
+        const res = await app().request(`/college/${orgToken}${path}`);
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+          "1",
+          "2",
+        ]);
+        expect(paths()).toEqual(["/contests/3/teams"]);
+      }
+
+      calls.length = 0;
+      const separator = await app().request(`/college/${orgToken}/teams%2f1`);
+      expect(separator.status).toBe(400);
+      expect(calls).toHaveLength(0);
+    });
+
+    test("a scoped request keeps its query string", async () => {
+      upstream({ "/teams": () => json(ROSTER) });
+      const res = await app().request(`/college/${orgToken}/teams?limit=5&q=A`);
+      expect(res.status).toBe(200);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe("http://dj.example/api/v4/teams?limit=5&q=A");
+      expect(((await res.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual(["1", "2"]);
+    });
+
+    test("HEAD on a filtered list answers without a body and fetches no roster", async () => {
+      upstream({
+        "/contests/3/balloons": () =>
+          json([{ balloonid: 1, teamid: 1, done: false }]),
+      });
+      const res = await app().request(`/college/${orgToken}/contests/3/balloons`, {
+        method: "HEAD",
+      });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("");
+      expect(paths()).toEqual(["/contests/3/balloons"]);
+    });
+
+    test("an unknown role is scoped, never treated as a super", async () => {
+      // Only reachable through a hand-edited store, but the rule is deny by
+      // default: `super` is the one exact role that skips scoping.
+      const odd = managers.create({
+        username: "odd",
+        password: "odd-pass",
+        role: "owner" as never,
+        orgIds: ["INST-01"],
+      });
+      if (!odd.ok) throw new Error("odd manager create failed");
+
+      upstream({ "/contests/3/teams": () => json(ROSTER) });
+      const res = await app().request(`/odd/${odd.token}/contests/3/teams`);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+        "1",
+        "2",
+      ]);
+    });
+
+    test("a roster that fails, is not JSON, or is oversized answers 502", async () => {
+      upstream({ "/contests/3/teams": () => new Response("boom", { status: 500 }) });
+      let res = await app().request(`/college/${orgToken}/contests/3/scoreboard`);
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual({ error: "upstream error" });
+
+      upstream({ "/contests/3/teams": () => new Response("not json", { status: 200 }) });
+      res = await app().request(`/college/${orgToken}/contests/3/scoreboard`);
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual({ error: "upstream response not understood" });
+
+      upstream({
+        "/contests/3/teams": () => new Response(new Uint8Array(32 * 1024 * 1024 + 1)),
+      });
+      res = await app().request(`/college/${orgToken}/contests/3/scoreboard`);
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual({ error: "upstream response not understood" });
+    });
+
+    test("an org manager without organisations sees empty lists and 404 singles", async () => {
+      const empty = managers.create({
+        username: "empty",
+        password: "empty-pass",
+        role: "org",
+        orgIds: [],
+      });
+      if (!empty.ok) throw new Error("empty manager create failed");
+
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+        "/organizations": () => json([{ id: "INST-01" }]),
+        "/teams/1": () => json({ id: "1", organization_id: "INST-01" }),
+      });
+
+      const teams = await app().request(`/empty/${empty.token}/contests/3/teams`);
+      expect(teams.status).toBe(200);
+      expect(await teams.json()).toEqual([]);
+
+      calls.length = 0;
+      const orgs = await app().request(`/empty/${empty.token}/organizations`);
+      expect(await orgs.json()).toEqual([]);
+      expect(calls).toHaveLength(1);
+
+      calls.length = 0;
+      const team = await app().request(`/empty/${empty.token}/teams/1`);
+      expect(team.status).toBe(404);
+
+      calls.length = 0;
+      const org = await app().request(`/empty/${empty.token}/organizations/INST-01`);
+      expect(org.status).toBe(404);
+      expect(calls).toHaveLength(0);
+    });
+
+    test("allow-listed metadata passes through with no roster call", async () => {
+      respond = () => new Response("ok", { status: 200 });
+      for (const path of [
+        "/contests",
+        "/contests/3",
+        "/contests/3/state",
+        "/contests/3/problems",
+        "/contests/3/problems/p1",
+        "/contests/3/problemset",
+        "/contests/3/samples.zip",
+        "/contests/3/banner",
+        "/languages",
+        "/judgement-types",
+      ]) {
+        calls.length = 0;
+        const res = await app().request(`/college/${orgToken}${path}`);
+        expect(res.status).toBe(200);
+        expect(calls).toHaveLength(1);
+        expect(paths()).toEqual([path]);
+      }
+    });
+
+    test("Authorization and Cookie tokens scope exactly like the URL segment", async () => {
+      upstream({
+        "/contests/3/teams": () => json(ROSTER),
+      });
+      const tokenHeaders: Array<Record<string, string>> = [
+        { authorization: `Bearer ${orgToken}` },
+        { cookie: `token=${orgToken}` },
+        { cookie: orgToken },
+      ];
+      for (const headers of tokenHeaders) {
+        calls.length = 0;
+        const res = await app().request(`/college/not-the-token/contests/3/teams`, { headers });
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as Array<{ id: string }>).map((row) => row.id)).toEqual([
+          "1",
+          "2",
+        ]);
+      }
+    });
+
+    test("the audit row records the final scoped status", async () => {
+      upstream({
+        "/teams/3": () => json({ id: "3", organization_id: "INST-02" }),
+      });
+      const out = await app().request(`/college/${orgToken}/teams/3`);
+      expect(out.status).toBe(404);
+      const blocked = await app().request(`/college/${orgToken}/users`);
+      expect(blocked.status).toBe(403);
+
+      const rows = audit.list();
+      expect(rows[0]).toMatchObject({ manager: "college", path: "/users", status: 403 });
+      expect(rows[1]).toMatchObject({ manager: "college", path: "/teams/3", status: 404 });
+    });
+  });
 });
 
 describe("GatewayAudit", () => {
@@ -514,7 +1096,7 @@ describe("createApp registration order", () => {
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), "gateway-order-"));
     managers = new ManagerStore(join(dataDir, "managers.json"));
-    const created = managers.create({ username: "mod", password: "mod-pass", role: "org", orgIds: [] });
+    const created = managers.create({ username: "mod", password: "mod-pass", role: "super", orgIds: [] });
     if (!created.ok) throw new Error(`manager create failed: ${created.reason}`);
     token = created.token;
     cfg = makeCfg();

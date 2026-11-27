@@ -14,6 +14,7 @@
       return {
         username: typeof data.username === "string" ? data.username : "",
         role: data.role === "super" ? "超级管理员" : "组织管理员",
+        roleRaw: data.role === "org" ? "org" : "super",
         current: "",
         next: "",
         confirm: "",
@@ -22,6 +23,8 @@
         submitting: false,
         token: "",
         resetting: false,
+        printUrl: typeof data.printForwardUrl === "string" ? data.printForwardUrl : "",
+        savingPrint: false,
       };
     },
     methods: {
@@ -66,6 +69,44 @@
           .catch(function () {
             self.error = "网络异常，请稍后再试";
             self.submitting = false;
+          });
+      },
+      savePrint: function () {
+        var self = this;
+        if (this.savingPrint) return;
+        this.error = "";
+        this.notice = "";
+        this.savingPrint = true;
+        fetch("/wxt/manage/api/v2/me/print", {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ forwardUrl: this.printUrl }),
+        })
+          .then(function (res) {
+            return res
+              .json()
+              .catch(function () {
+                return {};
+              })
+              .then(function (body) {
+                if (res.ok && body.manager) {
+                  self.printUrl =
+                    typeof body.manager.printForwardUrl === "string"
+                      ? body.manager.printForwardUrl
+                      : "";
+                  self.notice = self.printUrl
+                    ? "打印转发地址已保存"
+                    : "已清空转发地址：本组织的打印只计数、不转发";
+                } else {
+                  self.error = body.error || "保存转发地址失败，请稍后再试";
+                }
+                self.savingPrint = false;
+              });
+          })
+          .catch(function () {
+            self.error = "网络异常，请稍后再试";
+            self.savingPrint = false;
           });
       },
       resetToken: function () {
@@ -119,6 +160,17 @@
       "</el-form-item>" +
       '<el-button class="panel-submit" type="primary" native-type="submit" :loading="submitting">修改密码</el-button>' +
       "</el-form>" +
+      '<template v-if="roleRaw === \'org\'">' +
+      "<h2>打印转发</h2>" +
+      '<p class="panel-hint">本组织队伍的打印会转发到这个地址（xcpc-tools CodeHandler，例如 <code class="code-text">https://host/print/xxxx</code>）。' +
+      "留空表示只计数、不转发，<strong>不会</strong>改走全站默认地址。</p>" +
+      '<el-form label-position="top" @submit.prevent="savePrint">' +
+      '<el-form-item label="本组织的转发地址">' +
+      '<el-input v-model="printUrl" clearable placeholder="留空表示只计数、不转发"></el-input>' +
+      "</el-form-item>" +
+      '<el-button class="panel-submit" type="primary" native-type="submit" :loading="savingPrint">保存转发地址</el-button>' +
+      "</el-form>" +
+      "</template>" +
       "<h2>识别 Token</h2>" +
       '<p class="panel-hint">重置后旧 Token 立即失效，用于网关或外部工具的身份识别。</p>' +
       '<el-button type="warning" plain :loading="resetting" @click="resetToken">重置我的识别 Token</el-button>' +

@@ -14,6 +14,7 @@ function managerOf(role: Manager["role"], orgIds: string[] = []): Manager {
     mustChangePassword: false,
     tokenSha256: "0".repeat(64),
     createdAt: new Date(0).toISOString(),
+    printForwardUrl: "",
   };
 }
 

@@ -13,11 +13,11 @@
 
 功能要点：
 
-- **组织分流网关**：一条 `/wxt/{管理员账号}/{识别Token}/...` 的 URL 全量透传 DOMjudge API，交给 xcpc-tools 的 DOMjudge 模式或发球终端；下游永远拿不到 DOMjudge 管理凭据。网关调用逐条记账。
+- **组织分流网关**：一条 `/wxt/{管理员账号}/{识别Token}/...` 的 URL 对接 DOMjudge API，交给 xcpc-tools 的 DOMjudge 模式或发球终端。`role=super` 的 token 原样透传；`role=org` 的 token 只看到本组织的队伍、榜单、提交、气球、奖项与组别，比赛与题目元数据（比赛列表、state、problems、languages、judgement-types 等）原样放行，其余端点默认拒绝（写只放行气球 done/undone）。下游永远拿不到 DOMjudge 管理凭据，网关调用逐条记账。
 - **多管理员**：超管建管理员并勾选其负责的组织，每个管理员只看自己组织范围内的队伍、账号、队伍码、气球与登录审批。识别 Token 以 sha256 存储，明文只在创建/重置时显示一次，重置即作废旧值。
 - **队伍认证**：队伍码登录，时段（`teamLogin.start/end`）外走管理员审批；多账号队伍登录时看到账号选择页；免密注入的账号限定在 DOMjudge 里仍启用的范围内。
 - **气球**：任务只来自 DOMjudge 的 `GET /api/v4/contests/{id}/balloons`，`done` 为唯一权威；消失的气球标记「已隐藏」而不是已派送。
-- **打印**：只**计数**，不生成 PDF、不触发任何打印机；需要时可把提交转发给一个外部 CodeHandler。
+- **打印**：只**计数**，不生成 PDF、不触发任何打印机；可按组织把提交转发给各自的外部 CodeHandler，无归属的打印才走设置页的默认地址。
 - **比赛设置**：比赛 ID、气球轮询间隔、登录时段、DOMjudge 连接、打印令牌与转发地址都在「设置」页热生效；**比赛 ID 写一次即锁定**，换比赛只能「清空比赛数据」。
 - **结构化日志**：单个 `data/logs/latest.log`（启动截断），DOMjudge 密码、打印令牌与管理员通过管理台新设的密码都脱敏为 `********`；首启那行 `admin / admin` 是公开的默认值，不在脱敏范围内，改密后重启即消失。
 
@@ -59,7 +59,7 @@ bun run compile     # 编译单文件可执行程序到 dist/
 
 - 自建 DOMjudge 启用 `xheaders` 认证方式（`auth_methods` 包含 `xheaders`）时，队伍访问 `/login` 会自动注入 `X-DOMjudge-Login` / `X-DOMjudge-Pass` 实现免密登录；未启用时注入的头会被忽略，队伍看到 DOMjudge 自己的登录页（其余功能不受影响）。
 - 服务端调用 DOMjudge REST API 使用 `etc/restapi.secret` 对应的管理员凭据，填在「设置」页的 DOMjudge 段。网关用它构造上游 `Authorization`，下游的请求头里那份会被丢弃。
-- 打印回调 `POST /wxt/print` 接收 multipart 表单（`file` + `original` + `teamid` 等），要求请求头 `org.domjudge.print-token` 与「设置」页的打印令牌一致。它**只计数**，转发与否取决于 `print.forwardUrl`。DOMjudge 打印命令见 `script/print.sh`。
+- 打印回调 `POST /wxt/print` 接收 multipart 表单（`file` + `original` + `teamid` 等），要求请求头 `org.domjudge.print-token` 与「设置」页的打印令牌一致。它**只计数**；转发按队伍的组织路由到该组织管理员的 `printForwardUrl`，只有无归属的打印才用 `print.forwardUrl` 兜底。DOMjudge 打印命令见 `script/print.sh`。
 - 管理台 `/wxt/manage/api/v2/*` 的写操作有同源校验：nginx 终止 TLS 时必须同时转发 `Host` 与 `X-Forwarded-Proto`，否则保存操作会 403（nginx 示例见 deploy.md）。
 
 ## License

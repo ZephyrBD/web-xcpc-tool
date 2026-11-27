@@ -330,9 +330,10 @@
       '<p class="panel-hint" v-if="tokenMasked">当前已配置：<code class="code-text">{{ tokenMasked }}</code>（只显示前四位）</p>' +
       '<p class="panel-hint" v-else>尚未配置打印 Token。</p>' +
       "</el-form-item>" +
-      '<el-form-item label="转发地址">' +
+      '<el-form-item label="默认转发地址（兜底）">' +
       '<el-input v-model="form.forwardUrl" clearable placeholder="留空表示只计数、不转发"></el-input>' +
-      '<p class="panel-hint">清空此框并保存即只计数；地址本身不是机密，明文保存。</p>' +
+      '<p class="panel-hint">只用于<strong>没有归属管理员</strong>的打印（队伍未知、队伍没有组织、组织还没有管理员，或该组织的管理员已停用）。' +
+      "已归属某个组织管理员的打印不会走到这里：那位管理员在「我的 → 打印转发」里填了地址就发给它，留空就只计数。</p>" +
       "</el-form-item>" +
       "</el-form>" +
       '<el-button size="small" type="primary" :loading="saving === \'print\'" :disabled="!!saving" @click="save(\'print\')">保存打印设置</el-button>' +

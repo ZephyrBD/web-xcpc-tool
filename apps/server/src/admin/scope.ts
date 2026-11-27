@@ -1,9 +1,11 @@
 /**
- * Organisation scoping for the admin console: every number and row a page
- * shows goes through `inScope`. The DOMjudge gateway itself is deliberately
- * NOT scoped — a manager's token hands the downstream a whole DOMjudge API for
- * its account, which is the design (one account per org, one token per
- * account), not an accident of this module.
+ * Organisation scoping shared by the admin console and the DOMjudge gateway:
+ * every console number and row, and every filtered gateway read, goes through
+ * `inScope`. Both surfaces therefore agree on what "my organisation" means — a
+ * row with no organisation belongs to no org manager, and a super manager sees
+ * everything. The gateway (`src/gateway/scope.ts`) applies that rule to
+ * DOMjudge's team, scoreboard, submission, balloon, award and group payloads;
+ * it is no longer an unscoped pass-through for `role === "org"`.
  */
 import { CONTEXT_PATH, type Config } from "../config";
 import type { Manager } from "../managers/store";

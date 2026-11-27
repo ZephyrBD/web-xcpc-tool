@@ -18,7 +18,21 @@ export type Manager = {
   mustChangePassword: boolean;
   tokenSha256: string;
   createdAt: string;
+  /**
+   * This manager's CodeHandler address for prints from its organisations; empty
+   * means "count only, never use the global fallback". Meaningless (and forced
+   * empty) for a super, who covers no organisation.
+   */
+  printForwardUrl: string;
 };
+
+/** Stored records may predate a field; read paths fill the defaults in. */
+function normalizeManager(raw: Manager): Manager {
+  return {
+    ...raw,
+    printForwardUrl: typeof raw.printForwardUrl === "string" ? raw.printForwardUrl : "",
+  };
+}
 
 /** Lowercase only, 2–32 chars; the first char must be alphanumeric. */
 const NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{1,31}$/;
@@ -90,13 +104,13 @@ export class ManagerStore {
 
   /** Insertion order, which the JSON file preserves across reloads. */
   list(): Manager[] {
-    return Object.values(this.all());
+    return Object.values(this.all()).map(normalizeManager);
   }
 
   /** Case-sensitive exact match; null when absent. */
   get(username: string): Manager | null {
     const all = this.all();
-    return Object.hasOwn(all, username) ? all[username]! : null;
+    return Object.hasOwn(all, username) ? normalizeManager(all[username]!) : null;
   }
 
   /** True when at least one super admin exists (enabled or not). */
@@ -128,6 +142,7 @@ export class ManagerStore {
       mustChangePassword: false,
       tokenSha256: hashToken(token),
       createdAt: new Date().toISOString(),
+      printForwardUrl: "",
     };
     this.store.update((cur) => ({ ...cur, [manager.username]: manager }));
     return { ok: true, manager, token };
@@ -153,7 +168,13 @@ export class ManagerStore {
    */
   update(
     username: string,
-    patch: { password?: string; orgIds?: string[]; enabled?: boolean; mustChangePassword?: boolean },
+    patch: {
+      password?: string;
+      orgIds?: string[];
+      enabled?: boolean;
+      mustChangePassword?: boolean;
+      printForwardUrl?: string;
+    },
   ): Manager | null {
     const current = this.get(username);
     if (!current) return null;
@@ -166,6 +187,7 @@ export class ManagerStore {
       ...(patch.orgIds !== undefined ? { orgIds: normalizeOrgIds(patch.orgIds) } : {}),
       ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
       ...(patch.mustChangePassword !== undefined ? { mustChangePassword: patch.mustChangePassword } : {}),
+      ...(patch.printForwardUrl !== undefined ? { printForwardUrl: patch.printForwardUrl } : {}),
       ...(patch.password !== undefined && patch.password.length >= MIN_PASSWORD_LENGTH
         ? { passwordHash: hashSync(patch.password, 10) }
         : {}),
@@ -228,6 +250,7 @@ export class ManagerStore {
       mustChangePassword: true,
       tokenSha256: hashToken(this.uniqueToken()),
       createdAt: new Date().toISOString(),
+      printForwardUrl: "",
     };
     this.store.save({ [admin.username]: admin });
   }

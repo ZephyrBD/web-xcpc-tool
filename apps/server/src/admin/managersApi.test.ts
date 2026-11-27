@@ -165,7 +165,17 @@ describe("GET managers", () => {
 
     const mod = body.managers.find((m) => m.username === "mod")!;
     expect(Object.keys(mod).sort()).toEqual(
-      ["createdAt", "enabled", "mustChangePassword", "orgIds", "orgNames", "role", "username", "hasToken"].sort(),
+      [
+        "createdAt",
+        "enabled",
+        "mustChangePassword",
+        "orgIds",
+        "orgNames",
+        "printForwardUrl",
+        "role",
+        "username",
+        "hasToken",
+      ].sort(),
     );
     expect(mod).toMatchObject({
       username: "mod",
@@ -320,7 +330,7 @@ describe("PATCH managers", () => {
       body: JSON.stringify(body),
     });
 
-  test("only password, orgIds and enabled are accepted; username is always 400", async () => {
+  test("only password, orgIds, enabled and printForwardUrl are accepted; username is always 400", async () => {
     // Even an identical value is refused: the name is immutable by design.
     for (const body of [{ username: "super2" }, { role: "org" }, { mustChangePassword: false }]) {
       const res = await patch("super2", body);
@@ -376,6 +386,91 @@ describe("PATCH managers", () => {
     const body = (await onOrg.json()) as { manager: { orgIds: string[]; orgNames: string[] } };
     expect(body.manager.orgIds).toEqual(["o2"]);
     expect(body.manager.orgNames).toEqual(["组织二"]);
+  });
+
+  test("printForwardUrl is stored, trimmed, validated and refused on a super", async () => {
+    const saved = await patch("org1", { printForwardUrl: "  http://org1.test/print/x  " });
+    expect(saved.status).toBe(200);
+    expect(
+      ((await saved.json()) as { manager: { printForwardUrl: string } }).manager.printForwardUrl,
+    ).toBe("http://org1.test/print/x");
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("http://org1.test/print/x");
+
+    const cleared = await patch("org1", { printForwardUrl: "" });
+    expect(
+      ((await cleared.json()) as { manager: { printForwardUrl: string } }).manager.printForwardUrl,
+    ).toBe("");
+
+    for (const [value, reason] of [
+      ["ftp://handler.test/p", "invalid"],
+      ["not a url", "invalid"],
+      [42, "not-a-string"],
+    ] as const) {
+      const res = await patch("org1", { printForwardUrl: value });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { reason: string }).reason).toBe(reason);
+    }
+
+    const onSuper = await patch("super2", { printForwardUrl: "http://x.test/p" });
+    expect(onSuper.status).toBe(400);
+    expect(((await onSuper.json()) as { reason: string }).reason).toBe("super-print-url");
+    expect(world.managers.get("super2")!.printForwardUrl).toBe("");
+  });
+
+  test("a second address on one organisation is refused before any write", async () => {
+    expect((await patch("org1", { printForwardUrl: "http://org1.test/p" })).status).toBe(200);
+    const res = await patch("mod", { printForwardUrl: "http://mod.test/p" });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as {
+      reason: string;
+      conflicts: Array<{ orgId: string; other: string }>;
+    };
+    expect(body.reason).toBe("print-conflict");
+    expect(body.conflicts).toEqual([{ orgId: "o1", other: "org1" }]);
+    expect(world.managers.get("mod")!.printForwardUrl).toBe("");
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("http://org1.test/p");
+  });
+
+  test("re-enabling or re-scoping can create the same conflict, also 409", async () => {
+    expect((await patch("org1", { printForwardUrl: "http://org1.test/p" })).status).toBe(200);
+    // A disabled account may keep an address; enabling it starts the overlap.
+    expect((await patch("mod", { enabled: false })).status).toBe(200);
+    expect((await patch("mod", { printForwardUrl: "http://mod.test/p" })).status).toBe(200);
+    const enabled = await patch("mod", { enabled: true });
+    expect(enabled.status).toBe(409);
+    expect(((await enabled.json()) as { reason: string }).reason).toBe("print-conflict");
+    expect(world.managers.get("mod")!.enabled).toBe(false);
+    expect(world.managers.get("mod")!.printForwardUrl).toBe("http://mod.test/p");
+
+    // Disjoint orgs are fine until the scope starts overlapping.
+    expect((await patch("mod", { orgIds: ["o2"] })).status).toBe(200);
+    expect((await patch("mod", { enabled: true })).status).toBe(200);
+    const scoped = await patch("mod", { orgIds: ["o1"] });
+    expect(scoped.status).toBe(409);
+    expect(world.managers.get("mod")!.orgIds).toEqual(["o2"]);
+    expect(world.managers.get("mod")!.enabled).toBe(true);
+  });
+
+  test("neither settings field, orgIds, enabled nor the URL could have conflicts", async () => {
+    // An overlap a hand-edited store already holds must not block a patch that
+    // touches no routing field (a forgotten-password reset, say).
+    expect((await patch("org1", { printForwardUrl: "http://org1.test/p" })).status).toBe(200);
+    world.managers.update("mod", { printForwardUrl: "http://mod.test/p" });
+    const password = await patch("org1", { password: "new-pass-1" });
+    expect(password.status).toBe(200);
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("http://org1.test/p");
+  });
+
+  test("a super may clear a hand-edited address but may not set one", async () => {
+    world.managers.update("super2", { printForwardUrl: "http://leftover.test/p" });
+    const refused = await patch("super2", { printForwardUrl: "http://new.test/p" });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { reason: string }).reason).toBe("super-print-url");
+    expect(world.managers.get("super2")!.printForwardUrl).toBe("http://leftover.test/p");
+
+    const cleared = await patch("super2", { printForwardUrl: "" });
+    expect(cleared.status).toBe(200);
+    expect(world.managers.get("super2")!.printForwardUrl).toBe("");
   });
 
   test("disabling yourself is 400 and leaves the account enabled", async () => {
@@ -516,5 +611,80 @@ describe("POST managers/:username/token", () => {
       headers: world.superHeaders,
     });
     expect(res.status).toBe(404);
+  });
+});
+
+describe("PUT me/print", () => {
+  let world: World;
+
+  beforeEach(async () => {
+    world = await makeWorld();
+  });
+
+  afterEach(() => {
+    rmSync(world.dataDir, { recursive: true, force: true });
+  });
+
+  const put = (body: unknown, headers = world.orgHeaders) =>
+    world.app.request(`${MANAGE_API_PREFIX}/me/print`, {
+      method: "PUT",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+  test("an org manager saves and clears its own address", async () => {
+    const saved = await put({ forwardUrl: "  https://org1.test/print/route  " });
+    expect(saved.status).toBe(200);
+    const body = (await saved.json()) as { manager: Record<string, unknown> };
+    expect(body.manager.printForwardUrl).toBe("https://org1.test/print/route");
+    expect(JSON.stringify(body)).not.toContain("tokenSha256");
+    expect(JSON.stringify(body)).not.toContain("passwordHash");
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("https://org1.test/print/route");
+
+    const cleared = await put({ forwardUrl: "" });
+    expect(cleared.status).toBe(200);
+    expect(((await cleared.json()) as { manager: { printForwardUrl: string } }).manager.printForwardUrl).toBe(
+      "",
+    );
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("");
+  });
+
+  test("a super admin is refused and the field is never stored", async () => {
+    const res = await put({ forwardUrl: "http://admin.test/p" }, world.superHeaders);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { reason: string }).reason).toBe("super-print-url");
+    expect(world.managers.get("admin")!.printForwardUrl).toBe("");
+  });
+
+  test("a bad URL is 400 and leaves the stored value alone", async () => {
+    expect((await put({ forwardUrl: "http://org1.test/old" })).status).toBe(200);
+    for (const [forwardUrl, reason] of [
+      ["ftp://x.test/p", "invalid"],
+      ["not a url", "invalid"],
+      [7, "not-a-string"],
+    ] as const) {
+      const res = await put({ forwardUrl });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { reason: string }).reason).toBe(reason);
+    }
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("http://org1.test/old");
+    expect((await put({})).status).toBe(400);
+    const unknownKey = await put({ forwardUrl: "http://org1.test/p", orgIds: ["o2"] });
+    expect(unknownKey.status).toBe(400);
+    expect(((await unknownKey.json()) as { reason: string }).reason).toBe("bad-field");
+    expect(world.managers.get("org1")!.orgIds).toEqual(["o1"]);
+  });
+
+  test("an address overlapping another manager's organisation is 409", async () => {
+    world.managers.update("mod", { printForwardUrl: "http://mod.test/p" });
+    const res = await put({ forwardUrl: "http://org1.test/p" });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as {
+      reason: string;
+      conflicts: Array<{ orgId: string; other: string }>;
+    };
+    expect(body.reason).toBe("print-conflict");
+    expect(body.conflicts).toEqual([{ orgId: "o1", other: "mod" }]);
+    expect(world.managers.get("org1")!.printForwardUrl).toBe("");
   });
 });
