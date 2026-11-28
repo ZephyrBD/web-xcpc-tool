@@ -56,6 +56,7 @@
         noticeType: "success",
         teams: seeded || [],
         bulkBusy: "",
+        exportingPasswords: false,
         savingCode: "",
         resettingPassword: "",
         passwordDialog: {
@@ -423,6 +424,76 @@
         // attachment filename and never includes a password column.
         window.location.href = API + "/teams/export";
       },
+      /**
+       * CSV with passwords: the export is a POST (it re-checks the manager's
+       * own password), so a navigation cannot carry it. Ask for the password,
+       * fetch the text, then hand the blob to a temporary anchor.
+       */
+      exportCsvWithPasswords: function () {
+        var self = this;
+        if (this.exportingPasswords) return;
+        ElementPlus.ElMessageBox.prompt("导出含队伍密码的 CSV 需要重新输入当前管理员密码。", "导出含密码", {
+          inputType: "password",
+          inputPlaceholder: "当前管理员密码",
+          confirmButtonText: "导出",
+          cancelButtonText: "取消",
+        })
+          .then(function (answer) {
+            var password = answer && typeof answer.value === "string" ? answer.value : "";
+            return self.doExportWithPasswords(password);
+          })
+          .catch(function (err) {
+            // ElMessageBox rejects with "cancel"/"close" for a dismissed prompt.
+            if (err === "cancel" || err === "close") return;
+            self.error = messageOf(err);
+          });
+      },
+      doExportWithPasswords: function (password) {
+        var self = this;
+        this.error = "";
+        this.notice = "";
+        this.exportingPasswords = true;
+        return fetch(API + "/teams/export-with-passwords", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password: password }),
+        })
+          .then(function (res) {
+            if (res.ok) return res.text();
+            return res
+              .json()
+              .catch(function () {
+                return {};
+              })
+              .then(function (payload) {
+                var err = new Error(payload.message || payload.error || "导出失败，请稍后再试（HTTP " + res.status + "）");
+                err.status = res.status;
+                throw err;
+              });
+          })
+          .then(function (csv) {
+            self.exportingPasswords = false;
+            var date = new Date().toISOString().slice(0, 10);
+            var blob = new Blob([csv], { type: "text/csv; charset=utf-8" });
+            var url = URL.createObjectURL(blob);
+            var link = document.createElement("a");
+            link.href = url;
+            link.download = "teams-with-passwords-" + date + ".csv";
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            // The blob holds every plaintext password: release it at once.
+            URL.revokeObjectURL(url);
+            self.announce("已导出含密码的 CSV，请妥善保管并尽快删除");
+          })
+          .catch(function (err) {
+            self.exportingPasswords = false;
+            // 403 (wrong admin password) belongs inline with the other errors.
+            self.error = messageOf(err);
+            return null;
+          });
+      },
       bulkIncremental: function () {
         this.runBulk("incremental");
       },
@@ -493,7 +564,7 @@
       '<div class="teams">' +
       "<h1>队伍管理</h1>" +
       '<p class="panel-hint">当前账号 <strong>{{ username }}</strong>，只显示你有权查看的组织的队伍，共 {{ teams.length }} 支。' +
-      "识别码与密码由本工具管理，密码查看需要再次输入当前管理员密码。</p>" +
+      "识别码与密码由本工具管理，密码查看与「导出含密码」都需要再次输入当前管理员密码。</p>" +
       '<el-alert v-if="error" :title="error" type="error" :closable="false" show-icon></el-alert>' +
       '<el-alert v-if="notice" :title="notice" :type="noticeType" :closable="false" show-icon></el-alert>' +
       '<el-card shadow="never" class="section-card">' +
@@ -502,6 +573,7 @@
       '<el-button size="small" type="primary" plain :loading="bulkBusy === \'incremental\'" :disabled="!!bulkBusy" @click="bulkIncremental">增量补齐</el-button>' +
       '<el-button size="small" type="warning" plain :loading="bulkBusy === \'full\'" :disabled="!!bulkBusy" @click="bulkFull">全部重置</el-button>' +
       '<el-button size="small" plain @click="exportCsv">导出 CSV</el-button>' +
+      '<el-button size="small" plain :loading="exportingPasswords" @click="exportCsvWithPasswords">导出含密码</el-button>' +
       "</div></div></template>" +
       '<el-table v-show="teams.length > 0 || loading" v-loading="loading" :data="teams" size="small" border max-height="620">' +
       '<el-table-column prop="name" label="名称" min-width="150"></el-table-column>' +

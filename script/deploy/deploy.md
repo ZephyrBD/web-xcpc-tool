@@ -244,11 +244,13 @@ powershell -File script/deploy/start.ps1     # Windows
 
 1. `curl http://localhost:8080/wxt/health` 返回 `{"ok":true}`。
 2. 浏览器打开 `http://<host>:8080/wxt/manage/login`，用 `admin` / `admin` 登录，按提示改密。
-3. 「设置」页填 DOMjudge 连接（baseUrl、管理员账号密码）→ 保存 → 填比赛 ID 与轮询间隔 → 保存 → 点「立即同步」；`data/logs/latest.log` 应出现同步结果与 `balloon` 轮询记录。
+3. 「设置」页填 DOMjudge 连接（baseUrl、管理员账号密码）→ 保存 → 填比赛 ID 与轮询间隔 → 保存 → 点「立即同步」；`data/logs/latest.log` 应出现同步结果与 `balloon` 轮询记录。这个 DOMjudge 账号至少要有 `api_reader`、`api_writer`、`api_source_reader` 与 `jury`（或 `balloon`）角色，理由见 `docs/operators/org-gateway.md` §7.1。
 4. DOMjudge 管理端把队伍进站/外链 BaseURL 指向本工具站点根路径 `http://<host>:<port>/`（除 `/wxt` 外的路径都反代到 DOMjudge）。
 5. 「管理员」页新建一个组织管理员，勾选组织，**抄下识别 Token**（只显示一次），把 `/wxt/{账号}/{Token}/` 交给下游；用 `curl` 打一次 `…/api/v4/contests` 确认 200。
 6. 「队伍码」页生成/投屏队伍码；用一台队伍机器在 `/wxt/public/verify` 输码登录（多账号队伍会看到选择页）。
-7. 打印：DOMjudge 的 `print_command` 指向 `script/print.sh`（`PRINT_API`、`API_TOKEN` 改成你的部署值），提交一次，确认「总览」的打印计数 +1 且**没有出纸**；需要转发时，组织管理员在自己的「我的 → 打印转发」里填地址（超管也可在管理员详情里代填），无归属的打印才由「设置」页的默认 `forwardUrl` 兜底。
+7. 打印：DOMjudge 管理端 → Configuration settings → `print_command` 填
+   `/绝对路径/script/print.sh [location] [teamname] [teamid] [file] [original]`
+   （占位符就是 DOMjudge 自己的替换语法，顺序必须如此，脚本按位置读；`PRINT_API`、`API_TOKEN` 改成你的部署值）。提交一次，确认「总览」的打印计数 +1 且**没有出纸**；需要转发时，组织管理员在自己的「我的 → 打印转发」里填地址（超管也可在管理员详情里代填），无归属的打印才由「设置」页的默认 `forwardUrl` 兜底。完整配置与权限见 `docs/operators/org-gateway.md` §7。
 8. 升级安装沿用旧 `data/` 时，先确认管理员账号与下游 URL 可用；需要换比赛则先「清空比赛数据」再填新 ID。
 
 ## 安全说明

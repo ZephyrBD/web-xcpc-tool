@@ -494,6 +494,88 @@ describe("GET /manage/api/v2/teams/export", () => {
   });
 });
 
+describe("POST /manage/api/v2/teams/export-with-passwords", () => {
+  test("a wrong admin password is a 403 that leaks nothing and decrypts nothing", async () => {
+    world = await makeWorld();
+    world.accountsDir.setPassword("t1", "team101", "pw-t1");
+    const before = readFileSync(join(world.dataDir, "directory-accounts.json"), "utf8");
+
+    const res = await post(world.app, "/teams/export-with-passwords", world.org1, { password: "wrong" });
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({ error: "管理员密码不正确", reason: "bad-password" });
+    expect(JSON.stringify(body)).not.toContain("pw-t1");
+    // The account store is untouched: no decryption, no rewrite.
+    expect(readFileSync(join(world.dataDir, "directory-accounts.json"), "utf8")).toBe(before);
+  });
+
+  test("an empty or missing admin password is a 400", async () => {
+    world = await makeWorld();
+    world.accountsDir.setPassword("t1", "team101", "pw-t1");
+
+    const empty = await post(world.app, "/teams/export-with-passwords", world.org1, { password: "" });
+    expect(empty.status).toBe(400);
+    expect(await empty.json()).toEqual({ error: "密码不能为空" });
+
+    const missing = await post(world.app, "/teams/export-with-passwords", world.org1, {});
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toEqual({ error: "密码不能为空" });
+  });
+
+  test("the right password yields one CSV row per account, with 未知 for an unset password", async () => {
+    world = await makeWorld();
+    world.codes.set("t1", "code-t1");
+    world.accountsDir.setPassword("t1", "team101", "pw-t1");
+    world.codes.set("t5", "code-t5");
+    // A fifth team with no account at all must still keep one row.
+    world.teamsDir.replace([...TEAMS, record("t5", "队伍五", "o1", { groupIds: ["2"] })]);
+
+    const res = await post(world.app, "/teams/export-with-passwords", world.org1, { password: "org1-pass" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/csv; charset=utf-8");
+    expect(res.headers.get("content-disposition")).toMatch(
+      /^attachment; filename="teams-with-passwords-\d{4}-\d{2}-\d{2}\.csv"$/,
+    );
+
+    const text = await res.text();
+    expect(text.startsWith("\uFEFF")).toBe(true);
+    const lines = text.slice(1).split("\r\n");
+    expect(lines[0]).toBe("队伍名,组织,组别,座位,识别码,账号用户名,密码");
+    // t1 has four accounts: four rows, the team cells repeated, one password
+    // known and the other three 未知.
+    expect(lines.slice(1, 5)).toEqual([
+      "Team One,组织一,正式组,A-101,code-t1,team101,pw-t1",
+      "Team One,组织一,正式组,A-101,code-t1,team101b,未知",
+      "Team One,组织一,正式组,A-101,code-t1,teamadmin101,未知",
+      "Team One,组织一,正式组,A-101,code-t1,jury101,未知",
+    ]);
+    // t5 has no account: one row with both account cells empty.
+    expect(lines[5]).toBe("队伍五,组织一,测试组,,code-t5,,");
+    expect(lines.length).toBe(6);
+    // Org scoping: another org's team is absent.
+    expect(text).not.toContain("队伍二");
+  });
+
+  test("the exported plaintext never reaches the log file", async () => {
+    world = await makeWorld();
+    world.accountsDir.setPassword("t1", "team101", "pw-t1");
+    const logPath = join(world.dataDir, "logs", "latest.log");
+    initLogger({ logFilePath: logPath, console: false });
+    try {
+      const res = await post(world.app, "/teams/export-with-passwords", world.org1, { password: "org1-pass" });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("pw-t1");
+
+      const wrong = await post(world.app, "/teams/export-with-passwords", world.org1, { password: "wrong" });
+      expect(wrong.status).toBe(403);
+
+      expect(readFileSync(logPath, "utf8")).not.toContain("pw-t1");
+    } finally {
+      initLogger({ logFilePath: false, console: false });
+    }
+  });
+});
+
 describe("team bulk preview and run", () => {
   test("bulk preview and bulk run apply the same org scope", async () => {
     world = await makeWorld();

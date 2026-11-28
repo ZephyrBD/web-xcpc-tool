@@ -119,6 +119,8 @@ API_TOKEN="<设置页里「打印」那张卡上的 token>"
 
 队伍码在「队伍管理」里可以留空自动生成（12 位），也可以手填给投屏用。**手填的识别码至少 6 位**，短了会被拒绝：识别码本身就是登录凭据，3 位以内的码在千余次试探里就能被穷举，而那意味着直接登进别人的队伍。
 
+「导出 CSV」不含密码；旁边的「导出含密码」需要再输入一次当前管理员密码，每个队伍账号占一行，本工具从未设置过的密码写成「未知」——导出的文件本身就是一份明文密码表，用完请立即删除。
+
 **最后一个已启用的超管不能被停用**：当停用某账号会让「已启用的超管」变成零个时，接口会拒绝（403）而不是把系统锁死。要换超管，先启用新的，再停用旧的。
 
 ---
@@ -140,6 +142,72 @@ API_TOKEN="<设置页里「打印」那张卡上的 token>"
 
 **「立即同步」一次会把队伍、组织、组别、比赛名、账号一起拉下来。**
 没有设置比赛 ID 时，队伍/组织/比赛/账号仍会同步，但**组别名称为空**——组别是比赛内的概念。所以先设比赛 ID、再同步，顺序反了会看到一屏空组别名。
+
+---
+
+## 7. DOMjudge 侧要配什么
+
+本工具不修改 DOMjudge 的代码，但需要在 DOMjudge 管理端准备四样东西：一个 API 账号、`xheaders` 登录方式、打印命令、以及队伍的组织归属。
+
+### 7.1 API 账号（「设置 → DOMjudge 连接」用它）
+
+DOMjudge 管理端 → Users → 新建一个专用账号（例如 `wxt`），角色按下表勾选。这个账号会同时被管理台同步和网关使用：网关转发时总是用它换成上游的 Basic 认证，所以它的权限就是「超管 token 能做到什么」的上限，组织管理员的裁剪则由本工具在中间完成。
+
+| 角色 | 为什么必须有 |
+| --- | --- |
+| `api_reader` | 所有读接口（队伍、组织、比赛、组别、气球、提交、榜单、奖项、judgements）；少了它，公开接口只返回缩水数据 |
+| `api_writer` | 重置队伍密码走 `PUT /api/v4/users/{id}` |
+| `api_source_reader` | `/submissions/{id}/files`（提交文件 ZIP） |
+| `jury`（或 `balloon`） | 气球 done/undone 只认 `ROLE_JURY` 或 `ROLE_BALLOON`，`api_writer` 不够 |
+
+`admin` 不是必需；只有当你希望超管 token 通过网关做管理动作（建用户、改比赛）时才加。账号必须处于启用状态。
+
+在「设置 → DOMjudge 连接」填 `baseUrl`（**不带** `/api/v4`，例如 `http://127.0.0.1:12345` 或 `https://domjudge.internal`）、账号、密码。DOMjudge 用自签证书时，Bun 需要能信任它（`NODE_EXTRA_CA_CERTS`）。
+
+### 7.2 免密登录：`auth_methods` 加 `xheaders`
+
+DOMjudge 管理端 → Configuration settings → 找到 `auth_methods`（数组，选项只有 `ipaddress` 与 `xheaders`），勾上 `xheaders` 并保存，然后重启 domserver。
+
+工具在队伍访问 `/login` 时注入 `X-DOMjudge-Login`（用户名）与 `X-DOMjudge-Pass`（该账号密码的 base64），并在注入前**丢弃**客户端自带的这两个头。所以：
+
+- 队伍必须只经过本工具访问 DOMjudge。如果 DOMjudge 的 Web 端口还能被队伍直连，任何人都能自带 `X-DOMjudge-Login` 冒充别人登录——请把 DOMjudge 绑在回环/内网，只让本工具的 `baseUrl` 访问它。
+- 注入用的密码是本工具存的那一份。直接在 DOMjudge 里改了队伍密码后，免密登录会失败，直到在本工具里重置一次该账号密码（并「立即同步」）。
+
+没有配 `xheaders` 时其余功能都正常，只是队伍会看到 DOMjudge 的普通登录页。
+
+### 7.3 打印命令：`print_command`
+
+DOMjudge 管理端 → Configuration settings → `print_command`，填（**绝对路径**，且必须按这个参数顺序）：
+
+```bash
+/opt/web-xcpc-tool/script/print.sh [location] [teamname] [teamid] [file] [original]
+```
+
+- 入口必须是脚本路径本身（它有 `#!/bin/bash`；不要写成 `sh script/print.sh`，`[[ ]]` 在 dash 下会报错），并且对 domserver 的运行用户（通常 `www-data`）可执行。
+- DOMjudge 会对每个占位符做 shell 转义，所以**不要自己加引号**；空值也会作为空参数传入。
+- 脚本里的 `PRINT_API` 指向本工具（同机可以是 `http://127.0.0.1:<port>/wxt/print`，经 nginx 则是 `http://127.0.0.1/wxt/print`），`API_TOKEN` 必须等于「设置 → 打印」里的**打印 Token**。DOMjudge 服务器要能访问这个地址。
+- 队伍的 `location` 必须是座位号，`Online` 会被脚本拒绝；只允许 `.c/.cpp/.py/.txt/.java`。
+- 命令的 stdout 会显示在队伍的打印对话框里：脚本的诊断行 + 本工具的返回（转发成功时是 CodeHandler 的 `Code Print ID`，只计数时是 `{"ok":true}`）。
+
+### 7.4 队伍、组织与比赛数据
+
+- 先在 DOMjudge 里建好 organizations，再给每支队伍设置 organization（Affiliation）。**没有组织的队伍**只对超管 token 可见，它们的打印也只会走全站默认转发地址。
+- 队伍的 `location` 填座位号（气球与打印都用它）；队伍账号（role=`team`、启用）的 `team_id` 必须是该队伍的 external id。
+- 比赛 ID 要与「设置 → 比赛」一致，队伍要注册在这场比赛中；网关裁剪用的名单来自上游 `GET /contests/{cid}/teams`。
+- 改完组织归属或账号后，在「设置」页点一次**立即同步**：打印分流读的是本地 `data/teams.json` 镜像，不同步会继续按旧组织路由；网关裁剪用的是上游实时名单，不受影响。
+
+### 7.5 配完怎么验
+
+```bash
+# API 账号本身（200 且是完整列表）
+curl -u wxt:密码 http://<domjudge>/api/v4/users -o /dev/null -w '%{http_code}\n'
+
+# 组织 token 只看到本组织：数量应等于该组织队伍数
+curl -H 'Authorization: <识别Token>' \
+  http://<工具>/wxt/<管理员账号>/<识别Token>/api/v4/contests/<cid>/teams | jq length
+```
+
+管理台里再确认三件事：「立即同步」的报告数字非零；队伍码登录后直接进入 DOMjudge、不再要求输密码；打印一次后「总览」计数 +1 且没有出纸（配了转发时队伍会看到打印 ID）。
 
 ---
 

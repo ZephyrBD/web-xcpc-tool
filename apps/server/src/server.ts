@@ -943,12 +943,25 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
     return c.json({ password: accountsDir.passwordOf(team.id, target.username) });
   });
 
+  /** One CSV cell: quoted only when it carries a comma, quote or line break. */
+  const csvCell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+
+  /** BOM + CRLF so Excel opens the file correctly, whatever the locale. */
+  const csvResponse = (rows: string[][], filename: string) => {
+    const csv = "\uFEFF" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+    return new Response(csv, {
+      headers: {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": `attachment; filename="${filename}"`,
+      },
+    });
+  };
+
   /**
    * CSV export: no reveal required, and no password column at all. Same org
    * scope as the list, BOM + CRLF so Excel opens it correctly.
    */
   app.get(`${MANAGE_API_PREFIX}/teams/export`, (c) => {
-    const cell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
     const rows = [["队伍名", "组织", "组别", "座位", "识别码", "账号"]];
     for (const row of teamRows(currentManager(c))) {
       rows.push([
@@ -960,14 +973,45 @@ export function createApp(config: Config | ConfigStore, deps?: Partial<Deps>): H
         row.accounts.map((account) => account.username).join("、"),
       ]);
     }
-    const csv = "\uFEFF" + rows.map((r) => r.map(cell).join(",")).join("\r\n");
+    return csvResponse(rows, `teams-${new Date().toISOString().slice(0, 10)}.csv`);
+  });
+
+  /**
+   * CSV export WITH passwords: same gate as the reveal route (the caller
+   * re-enters the manager's own password), same org scope as the list. One row
+   * per account so every password has its own cell; the team-level cells
+   * repeat. The plaintext is written into this response only, never logged.
+   */
+  app.post(`${MANAGE_API_PREFIX}/teams/export-with-passwords`, async (c) => {
+    // Compare before touching the account store: a wrong admin password must
+    // not decrypt anything.
+    const body = await c.req.json().catch(() => null);
+    const managerPassword = typeof body?.password === "string" ? body.password : "";
+    if (managerPassword === "") return c.json({ error: "密码不能为空" }, 400);
+    if (!(await compare(managerPassword, currentManager(c).passwordHash))) {
+      return c.json({ error: "管理员密码不正确", reason: "bad-password" }, 403);
+    }
+    const rows = [["队伍名", "组织", "组别", "座位", "识别码", "账号用户名", "密码"]];
+    for (const row of teamRows(currentManager(c))) {
+      const teamCells = [
+        row.name,
+        row.organization ?? "",
+        row.groups.join("、"),
+        row.seat ?? "",
+        row.code ?? "",
+      ];
+      if (row.accounts.length === 0) {
+        // A team with no account still gets its row, with both account cells empty.
+        rows.push([...teamCells, "", ""]);
+        continue;
+      }
+      for (const account of row.accounts) {
+        // null = this tool never set it; 未知 matches the detail dialog's copy.
+        rows.push([...teamCells, account.username, accountsDir.passwordOf(row.id, account.username) ?? "未知"]);
+      }
+    }
     const date = new Date().toISOString().slice(0, 10);
-    return new Response(csv, {
-      headers: {
-        "content-type": "text/csv; charset=utf-8",
-        "content-disposition": `attachment; filename="teams-${date}.csv"`,
-      },
-    });
+    return csvResponse(rows, `teams-with-passwords-${date}.csv`);
   });
 
   /**
